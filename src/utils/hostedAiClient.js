@@ -2,6 +2,7 @@
 
 const storage = require('../storage');
 const { getHostedApiBaseUrl, isHostedGatewayConfigured } = require('../config/publicRuntimeConfig');
+const { HttpStatusError, parseRetryAfter } = require('./reliability');
 
 function getLicenseAuthorizationHeader() {
     const license = storage.getLicense();
@@ -27,7 +28,12 @@ function assertHostedGatewayReady() {
     return { baseUrl: baseUrl.replace(/\/+$/, ''), auth };
 }
 
-async function streamHostedChatCompletion({ model, messages, onToken, temperature = 0.7, maxTokens = 16384 }) {
+/**
+ * Streams a completion from the hosted gateway.
+ * - signal: aborts the request (used for deadlines)
+ * - onChunk: called whenever any bytes arrive (keeps idle deadlines alive)
+ */
+async function streamHostedChatCompletion({ model, messages, onToken, onChunk, signal, temperature = 0.7, maxTokens = 16384 }) {
     const { baseUrl, auth } = assertHostedGatewayReady();
 
     const response = await fetch(`${baseUrl}/v1/chat/completions`, {
@@ -44,16 +50,21 @@ async function streamHostedChatCompletion({ model, messages, onToken, temperatur
             temperature,
             max_tokens: maxTokens,
         }),
+        signal,
     });
 
     if (!response.ok) {
-        const errorText = await response.text();
+        const errorText = await response.text().catch(() => '');
         if (response.status === 404) {
-            throw new Error(
+            throw new HttpStatusError(
+                404,
                 'Included AI gateway is unavailable (404). Add an OpenRouter API key on the home screen, or retry after the service is updated.'
             );
         }
-        throw new Error(`Hosted AI gateway error ${response.status}: ${errorText.slice(0, 200)}`);
+        throw new HttpStatusError(response.status, `Hosted AI gateway error ${response.status}: ${errorText.slice(0, 200)}`, {
+            retryAfterSec: parseRetryAfter(response, errorText),
+            body: errorText.slice(0, 500),
+        });
     }
 
     const reader = response.body?.getReader?.();
@@ -78,6 +89,9 @@ async function streamHostedChatCompletion({ model, messages, onToken, temperatur
             break;
         }
 
+        if (onChunk) {
+            onChunk();
+        }
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
         buffer = lines.pop() || '';

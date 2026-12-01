@@ -1,5 +1,5 @@
 const { GoogleGenAI, Modality } = require('@google/genai');
-const { BrowserWindow, ipcMain } = require('electron');
+const { BrowserWindow, ipcMain, powerSaveBlocker } = require('electron');
 const { spawn } = require('child_process');
 const { saveDebugAudio } = require('../audioUtils');
 const { buildSessionSystemPrompt } = require('./prompts');
@@ -18,6 +18,7 @@ const {
 } = require('../storage');
 const { getOpenRouterAccess, getUserOpenRouterApiKey } = require('./openrouterCredentials');
 const { streamHostedChatCompletion } = require('./hostedAiClient');
+const { createStreamDeadline, runWithRetry, describeAnswerError, HttpStatusError, parseRetryAfter, createRestartPolicy } = require('./reliability');
 const polar = require('./polar');
 const { connectCloud, sendCloudAudio, sendCloudText, sendCloudImage, closeCloud, isCloudActive, setOnTurnComplete } = require('./cloud');
 const { startTransportLog, logTransportEvent, closeTransportLog } = require('./transportLogger');
@@ -89,6 +90,10 @@ let openRouterRequestStartedForTurn = false;
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
 const OPENROUTER_MAX_TOKENS = 16384;
 const OPENROUTER_VISION_MODEL = DEFAULT_ANSWER_MODEL;
+// Deadlines keep one stalled request from freezing the session (see utils/reliability.js).
+const ANSWER_DEADLINE = { firstTokenMs: 15000, idleMs: 20000, totalMs: 90000 };
+const VISION_DEADLINE = { firstTokenMs: 30000, idleMs: 25000, totalMs: 120000 };
+const ANSWER_RETRIES = 1;
 const OPENROUTER_EMPTY_RESPONSE_MESSAGE =
     'OpenRouter reached the maximum token limit before returning a final answer. Try a shorter prompt or a different model.';
 
@@ -98,6 +103,29 @@ let sessionParams = null;
 let reconnectAttempts = 0;
 const MAX_RECONNECT_ATTEMPTS = 3;
 const RECONNECT_DELAY = 2000;
+
+// Keep macOS from suspending/throttling the app (App Nap) while a session is live.
+let sessionPowerBlockerId = null;
+
+function beginSessionPowerGuard() {
+    if (sessionPowerBlockerId !== null && powerSaveBlocker.isStarted(sessionPowerBlockerId)) return;
+    try {
+        sessionPowerBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    } catch (error) {
+        console.warn('Could not start power save blocker:', error.message);
+        sessionPowerBlockerId = null;
+    }
+}
+
+function endSessionPowerGuard() {
+    if (sessionPowerBlockerId === null) return;
+    try {
+        if (powerSaveBlocker.isStarted(sessionPowerBlockerId)) powerSaveBlocker.stop(sessionPowerBlockerId);
+    } catch (error) {
+        console.warn('Could not stop power save blocker:', error.message);
+    }
+    sessionPowerBlockerId = null;
+}
 
 function sendToRenderer(channel, data) {
     const windows = BrowserWindow.getAllWindows();
@@ -274,7 +302,7 @@ function stripThinkingTags(text) {
     return text.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '').trim();
 }
 
-async function readOpenRouterSseStream(response, eventPrefix, onDisplayText) {
+async function readOpenRouterSseStream(response, eventPrefix, onDisplayText, onChunk = null) {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -286,6 +314,7 @@ async function readOpenRouterSseStream(response, eventPrefix, onDisplayText) {
         const { done, value } = await reader.read();
         if (done) break;
 
+        if (onChunk) onChunk();
         buffer += decoder.decode(value, { stream: true });
         logTransportEvent(`${eventPrefix}.stream_chunk`, { chunk: buffer.slice(-2000) });
 
@@ -327,10 +356,94 @@ async function readOpenRouterSseStream(response, eventPrefix, onDisplayText) {
     return { fullText, finishReason };
 }
 
+/**
+ * One streaming answer attempt against the hosted gateway or the user's OpenRouter key,
+ * bounded by a deadline. Errors are tagged `partial` when text already reached the UI.
+ */
+async function streamAnswerOnce({ model, messages, eventPrefix, deadlineOptions, onDisplayText, extraBody = {} }) {
+    const deadline = createStreamDeadline(deadlineOptions);
+    let lastDisplayText = '';
+    const handleText = (displayText, isFirst) => {
+        if (!lastDisplayText) deadline.firstToken();
+        lastDisplayText = displayText;
+        onDisplayText(displayText, isFirst);
+    };
+
+    try {
+        if (usesHostedAnswerGateway()) {
+            return await streamHostedChatCompletion({
+                model,
+                messages,
+                signal: deadline.signal,
+                onChunk: deadline.activity,
+                onToken: handleText,
+            });
+        }
+
+        const openRouterApiKey = getUserOpenRouterApiKey();
+        if (!openRouterApiKey) {
+            throw new Error('OpenRouter key required.');
+        }
+
+        const response = await fetch(OPENROUTER_API_URL, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${openRouterApiKey}`,
+                'Content-Type': 'application/json',
+                'HTTP-Referer': 'https://openrouter.ai',
+                'X-OpenRouter-Title': 'menace-agent',
+            },
+            body: JSON.stringify({
+                model,
+                messages,
+                stream: true,
+                ...getAnswerModelOptions(model),
+                max_tokens: OPENROUTER_MAX_TOKENS,
+                ...extraBody,
+            }),
+            signal: deadline.signal,
+        });
+
+        if (!response.ok) {
+            const errorText = await response.text().catch(() => '');
+            console.error('OpenRouter API error:', response.status, errorText);
+            logTransportEvent(`${eventPrefix}.http_error`, { status: response.status, body: errorText });
+            throw new HttpStatusError(response.status, `OpenRouter error: ${response.status}`, {
+                retryAfterSec: parseRetryAfter(response, errorText),
+                body: errorText.slice(0, 500),
+            });
+        }
+
+        logTransportEvent(`${eventPrefix}.http_response`, { status: response.status });
+        return await readOpenRouterSseStream(response, eventPrefix, handleText, deadline.activity);
+    } catch (error) {
+        const finalError = deadline.timeoutError || error;
+        if (lastDisplayText) {
+            finalError.partial = true;
+            finalError.partialText = lastDisplayText;
+        }
+        throw finalError;
+    } finally {
+        deadline.dispose();
+    }
+}
+
+function streamAnswerWithRetry(options) {
+    return runWithRetry(() => streamAnswerOnce(options), {
+        retries: ANSWER_RETRIES,
+        onRetry: (error, attempt) => {
+            console.warn(`Answer attempt failed (${error.message}); retrying (${attempt}/${ANSWER_RETRIES})`);
+            logTransportEvent(`${options.eventPrefix}.retry`, { attempt, error: error.message, status: error.status || null });
+            sendToRenderer('update-status', 'Retrying answer...');
+        },
+    });
+}
+
 async function sendToOpenRouter(transcription) {
     const access = getOpenRouterAccess();
     if (!access.available) {
         console.log('No OpenRouter or hosted gateway access configured, skipping answer routing');
+        sendToRenderer('update-status', 'No AI access configured. Activate your pass or add a key on the home screen.');
         return;
     }
 
@@ -351,10 +464,8 @@ async function sendToOpenRouter(transcription) {
         source: access.source,
     });
 
-    answerConversationHistory.push({
-        role: 'user',
-        content: transcription.trim(),
-    });
+    const userTurn = { role: 'user', content: transcription.trim() };
+    answerConversationHistory.push(userTurn);
 
     if (answerConversationHistory.length > 20) {
         answerConversationHistory = answerConversationHistory.slice(-20);
@@ -362,109 +473,81 @@ async function sendToOpenRouter(transcription) {
 
     const messages = [{ role: 'system', content: currentSystemPrompt || 'You are a helpful assistant.' }, ...answerConversationHistory];
 
+    let fullText = '';
+    let finishReason = 'stop';
     try {
-        let fullText = '';
-        let finishReason = 'stop';
-
-        if (usesHostedAnswerGateway()) {
-            const hostedResult = await streamHostedChatCompletion({
-                model: modelToUse,
-                messages,
-                onToken: (displayText, isFirst) => {
-                    sendToRenderer(isFirst ? 'new-response' : 'update-response', displayText);
-                },
-            });
-            fullText = hostedResult.fullText;
-            finishReason = hostedResult.finishReason;
-        } else {
-            const openRouterApiKey = getUserOpenRouterApiKey();
-            if (!openRouterApiKey) {
-                return;
-            }
-
-            const response = await fetch(OPENROUTER_API_URL, {
-                method: 'POST',
-                headers: {
-                    Authorization: `Bearer ${openRouterApiKey}`,
-                    'Content-Type': 'application/json',
-                    'HTTP-Referer': 'https://openrouter.ai',
-                    'X-OpenRouter-Title': 'menace-agent',
-                },
-                body: JSON.stringify({
-                    model: modelToUse,
-                    messages,
-                    stream: true,
-                    ...getAnswerModelOptions(modelToUse),
-                    temperature: 0.7,
-                    max_tokens: OPENROUTER_MAX_TOKENS,
-                }),
-            });
-
-            if (!response.ok) {
-                const errorText = await response.text();
-                console.error('OpenRouter API error:', response.status, errorText);
-                logTransportEvent('openrouter.text.http_error', {
-                    status: response.status,
-                    body: errorText,
-                });
-                sendToRenderer('update-status', `OpenRouter error: ${response.status}`);
-                return;
-            }
-
-            logTransportEvent('openrouter.text.http_response', {
-                status: response.status,
-            });
-
-            const streamResult = await readOpenRouterSseStream(response, 'openrouter.text', (displayText, isFirst) => {
+        const result = await streamAnswerWithRetry({
+            model: modelToUse,
+            messages,
+            eventPrefix: 'openrouter.text',
+            deadlineOptions: ANSWER_DEADLINE,
+            extraBody: { temperature: 0.7 },
+            onDisplayText: (displayText, isFirst) => {
                 sendToRenderer(isFirst ? 'new-response' : 'update-response', displayText);
-            });
-            fullText = streamResult.fullText;
-            finishReason = streamResult.finishReason;
-        }
+            },
+        });
+        fullText = result.fullText;
+        finishReason = result.finishReason;
+    } catch (error) {
+        console.error('Error calling answer API:', error);
+        logTransportEvent('openrouter.text.error', {
+            error: error.message,
+            status: error.status || null,
+            partial: Boolean(error.partial),
+        });
 
-        const cleanedResponse = stripThinkingTags(fullText);
-        const modelKey = modelToUse.split('/').pop();
-
-        const systemPromptChars = (currentSystemPrompt || 'You are a helpful assistant.').length;
-        const historyChars = answerConversationHistory.reduce((sum, msg) => sum + (msg.content || '').length, 0);
-        const inputChars = systemPromptChars + historyChars;
-        const outputChars = cleanedResponse.length;
-
-        incrementCharUsage('openrouter', modelKey, inputChars + outputChars);
-
-        if (cleanedResponse) {
-            answerConversationHistory.push({
-                role: 'assistant',
-                content: cleanedResponse,
-            });
-
-            saveConversationTurn(transcription, cleanedResponse);
-        } else {
-            console.warn(`OpenRouter returned no final answer (${modelToUse})`);
-            logTransportEvent('openrouter.text.empty_response', {
-                model: modelToUse,
-                fullText,
-                finishReason,
-            });
-            sendToRenderer('new-response', OPENROUTER_EMPTY_RESPONSE_MESSAGE);
-            sendToRenderer('update-status', 'OpenRouter reached the token limit');
+        const partialAnswer = error.partial ? stripThinkingTags(error.partialText || '') : '';
+        if (partialAnswer) {
+            answerConversationHistory.push({ role: 'assistant', content: partialAnswer });
+            saveConversationTurn(transcription, partialAnswer);
+            sendToRenderer('update-status', 'Answer was cut off. Ask again if you need more.');
             return;
         }
 
-        logTransportEvent('openrouter.text.completed', {
-            model: modelToUse,
-            response: cleanedResponse,
-        });
-        console.log(`OpenRouter response completed (${modelToUse})`);
-        sendToRenderer('update-status', 'Listening...');
-    } catch (error) {
-        console.error('Error calling OpenRouter API:', error);
-        logTransportEvent('openrouter.text.error', {
-            error: error.message,
-            stack: error.stack,
-        });
-        sendToRenderer('update-status', 'OpenRouter error: ' + error.message);
+        // Keep history alternating user/assistant so the next question isn't skewed.
+        const index = answerConversationHistory.lastIndexOf(userTurn);
+        if (index !== -1) answerConversationHistory.splice(index, 1);
+        sendToRenderer('update-status', describeAnswerError(error));
+        return;
     }
+
+    const cleanedResponse = stripThinkingTags(fullText);
+    const modelKey = modelToUse.split('/').pop();
+
+    const systemPromptChars = (currentSystemPrompt || 'You are a helpful assistant.').length;
+    const historyChars = answerConversationHistory.reduce((sum, msg) => sum + (msg.content || '').length, 0);
+    const inputChars = systemPromptChars + historyChars;
+    const outputChars = cleanedResponse.length;
+
+    incrementCharUsage('openrouter', modelKey, inputChars + outputChars);
+
+    if (cleanedResponse) {
+        answerConversationHistory.push({
+            role: 'assistant',
+            content: cleanedResponse,
+        });
+
+        saveConversationTurn(transcription, cleanedResponse);
+    } else {
+        console.warn(`OpenRouter returned no final answer (${modelToUse})`);
+        logTransportEvent('openrouter.text.empty_response', {
+            model: modelToUse,
+            fullText,
+            finishReason,
+        });
+        const index = answerConversationHistory.lastIndexOf(userTurn);
+        if (index !== -1) answerConversationHistory.splice(index, 1);
+        sendToRenderer('new-response', OPENROUTER_EMPTY_RESPONSE_MESSAGE);
+        sendToRenderer('update-status', 'OpenRouter reached the token limit');
+        return;
+    }
+
+    logTransportEvent('openrouter.text.completed', {
+        model: modelToUse,
+        response: cleanedResponse,
+    });
+    console.log(`OpenRouter response completed (${modelToUse})`);
+    sendToRenderer('update-status', 'Listening...');
 }
 
 async function sendToGemma(transcription) {
@@ -829,33 +912,106 @@ function resolveMacOSSystemAudioDumpPath() {
     return candidates[candidates.length - 1];
 }
 
-async function startMacOSAudioCapture(geminiSessionRef) {
-    if (process.platform !== 'darwin') return false;
+// SystemAudioDump watchdog: the helper streams real-time PCM (zeros during silence), so a
+// data gap means it hung, and an exit while a session wants audio means it crashed or was
+// interrupted (device switch, sleep, permission change). Both restart with bounded backoff.
+const SYSTEM_AUDIO_STALL_MS = 15000;
+const SYSTEM_AUDIO_SILENCE_WARN_MS = 45000;
+const SYSTEM_AUDIO_SOUND_THRESHOLD = 64; // int16 amplitude; anything above is real sound
+const systemAudioRestartPolicy = createRestartPolicy({ maxRestarts: 3, windowMs: 60000, baseDelayMs: 500 });
+let systemAudioWanted = false;
+let systemAudioSessionRef = null;
+let systemAudioRestartTimer = null;
+let systemAudioWatchdogTimer = null;
+let systemAudioLastDataAt = 0;
+let systemAudioStartedAt = 0;
+let systemAudioHeardSound = false;
+let systemAudioSilenceWarned = false;
 
+function chunkHasSound(pcm16Buffer) {
+    for (let i = 0; i + 1 < pcm16Buffer.length; i += 2) {
+        if (Math.abs(pcm16Buffer.readInt16LE(i)) > SYSTEM_AUDIO_SOUND_THRESHOLD) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function clearSystemAudioTimers() {
+    clearTimeout(systemAudioRestartTimer);
+    clearInterval(systemAudioWatchdogTimer);
+    systemAudioRestartTimer = null;
+    systemAudioWatchdogTimer = null;
+}
+
+function scheduleSystemAudioRestart(reason) {
+    if (!systemAudioWanted || systemAudioRestartTimer) return;
+
+    const delay = systemAudioRestartPolicy.next();
+    if (delay === null) {
+        console.error('SystemAudioDump keeps stopping; giving up:', reason);
+        systemAudioWanted = false;
+        clearSystemAudioTimers();
+        sendToRenderer(
+            'update-status',
+            'System audio capture keeps stopping. Check Screen & System Audio Recording permission, then restart the session.'
+        );
+        return;
+    }
+
+    console.warn(`SystemAudioDump ${reason}; restarting in ${delay}ms`);
+    sendToRenderer('update-status', 'Audio capture interrupted. Reconnecting...');
+    systemAudioRestartTimer = setTimeout(async () => {
+        systemAudioRestartTimer = null;
+        if (!systemAudioWanted) return;
+        const started = await spawnSystemAudioDump(systemAudioSessionRef);
+        if (started) {
+            sendToRenderer('update-status', 'Listening...');
+        } else {
+            scheduleSystemAudioRestart('failed to start');
+        }
+    }, delay);
+}
+
+function checkSystemAudioHealth() {
+    if (!systemAudioWanted) return;
+    const now = Date.now();
+
+    if (systemAudioProc && systemAudioLastDataAt && now - systemAudioLastDataAt > SYSTEM_AUDIO_STALL_MS) {
+        console.warn(`SystemAudioDump produced no data for ${now - systemAudioLastDataAt}ms; killing it`);
+        systemAudioLastDataAt = 0;
+        systemAudioProc.kill('SIGKILL'); // the close handler schedules the restart
+        return;
+    }
+
+    if (!systemAudioHeardSound && !systemAudioSilenceWarned && now - systemAudioStartedAt > SYSTEM_AUDIO_SILENCE_WARN_MS) {
+        systemAudioSilenceWarned = true;
+        sendToRenderer('update-status', 'No system audio heard yet. Play some audio, or check Screen & System Audio Recording permission.');
+    }
+}
+
+async function spawnSystemAudioDump(geminiSessionRef) {
     // Kill any existing SystemAudioDump processes first
     await killExistingSystemAudioDump();
-
-    console.log('Starting macOS audio capture with SystemAudioDump...');
+    if (!systemAudioWanted) return false;
 
     const systemAudioPath = resolveMacOSSystemAudioDumpPath();
-
     console.log('SystemAudioDump path:', systemAudioPath);
 
-    const spawnOptions = {
+    const proc = spawn(systemAudioPath, [], {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-            ...process.env,
-        },
-    };
+        env: { ...process.env },
+    });
 
-    systemAudioProc = spawn(systemAudioPath, [], spawnOptions);
-
-    if (!systemAudioProc.pid) {
+    if (!proc.pid) {
         console.error('Failed to start SystemAudioDump');
+        proc.on('error', () => {});
         return false;
     }
 
-    console.log('SystemAudioDump started with PID:', systemAudioProc.pid);
+    systemAudioProc = proc;
+    systemAudioLastDataAt = Date.now();
+    console.log('SystemAudioDump started with PID:', proc.pid);
 
     const CHUNK_DURATION = 0.1;
     const SAMPLE_RATE = 24000;
@@ -865,7 +1021,8 @@ async function startMacOSAudioCapture(geminiSessionRef) {
 
     let audioBuffer = Buffer.alloc(0);
 
-    systemAudioProc.stdout.on('data', data => {
+    proc.stdout.on('data', data => {
+        systemAudioLastDataAt = Date.now();
         audioBuffer = Buffer.concat([audioBuffer, data]);
 
         while (audioBuffer.length >= CHUNK_SIZE) {
@@ -873,6 +1030,13 @@ async function startMacOSAudioCapture(geminiSessionRef) {
             audioBuffer = audioBuffer.slice(CHUNK_SIZE);
 
             const monoChunk = CHANNELS === 2 ? convertStereoToMono(chunk) : chunk;
+
+            if (!systemAudioHeardSound && chunkHasSound(monoChunk)) {
+                systemAudioHeardSound = true;
+                if (systemAudioSilenceWarned) {
+                    sendToRenderer('update-status', 'Listening...');
+                }
+            }
 
             if (currentProviderMode === 'cloud') {
                 sendCloudAudio(monoChunk);
@@ -895,20 +1059,59 @@ async function startMacOSAudioCapture(geminiSessionRef) {
         }
     });
 
-    systemAudioProc.stderr.on('data', data => {
+    proc.stderr.on('data', data => {
         console.error('SystemAudioDump stderr:', data.toString());
     });
 
-    systemAudioProc.on('close', code => {
+    proc.on('close', code => {
         console.log('SystemAudioDump process closed with code:', code);
+        if (proc !== systemAudioProc) return; // stopped on purpose or already replaced
         systemAudioProc = null;
+        scheduleSystemAudioRestart(`exited with code ${code}`);
     });
 
-    systemAudioProc.on('error', err => {
+    proc.on('error', err => {
         console.error('SystemAudioDump process error:', err);
+        if (proc !== systemAudioProc) return;
         systemAudioProc = null;
+        scheduleSystemAudioRestart(`errored: ${err.message}`);
     });
 
+    return true;
+}
+
+async function startMacOSAudioCapture(geminiSessionRef) {
+    if (process.platform !== 'darwin') return false;
+
+    console.log('Starting macOS audio capture with SystemAudioDump...');
+    clearSystemAudioTimers();
+    systemAudioWanted = true;
+    systemAudioSessionRef = geminiSessionRef;
+    systemAudioRestartPolicy.reset();
+    systemAudioStartedAt = Date.now();
+    systemAudioHeardSound = false;
+    systemAudioSilenceWarned = false;
+
+    const started = await spawnSystemAudioDump(geminiSessionRef);
+    if (!started) {
+        systemAudioWanted = false;
+        return false;
+    }
+
+    systemAudioWatchdogTimer = setInterval(checkSystemAudioHealth, 5000);
+    return true;
+}
+
+/** Restart capture after sleep/wake or a device change, if a session is using it. */
+function restartMacOSAudioCapture(reason = 'restart requested') {
+    if (!systemAudioWanted) return false;
+    systemAudioRestartPolicy.reset();
+    if (systemAudioProc) {
+        console.log(`Restarting SystemAudioDump: ${reason}`);
+        systemAudioProc.kill('SIGKILL'); // the close handler restarts it
+    } else {
+        scheduleSystemAudioRestart(reason);
+    }
     return true;
 }
 
@@ -925,10 +1128,13 @@ function convertStereoToMono(stereoBuffer) {
 }
 
 function stopMacOSAudioCapture() {
+    systemAudioWanted = false;
+    clearSystemAudioTimers();
     if (systemAudioProc) {
         console.log('Stopping SystemAudioDump...');
-        systemAudioProc.kill('SIGTERM');
+        const proc = systemAudioProc;
         systemAudioProc = null;
+        proc.kill('SIGTERM');
     }
 }
 
@@ -976,57 +1182,17 @@ async function sendImageToOpenRouter(base64Data, prompt) {
         console.log(`Sending image answer request (${model}, ${access.source}, streaming)...`);
         logTransportEvent('openrouter.vision.request', { model, prompt, source: access.source });
 
-        if (usesHostedAnswerGateway()) {
-            let fullText = '';
-            const hostedResult = await streamHostedChatCompletion({
-                model,
-                messages,
-                onToken: (displayText, isFirst) => {
-                    fullText = displayText;
-                    sendToRenderer(isFirst ? 'new-response' : 'update-response', displayText);
-                },
-            });
-            fullText = hostedResult.fullText || fullText;
-            if (fullText.trim()) {
-                saveScreenAnalysis(prompt, fullText, model);
-            }
-            return { success: true, model };
-        }
-
-        const openRouterApiKey = getUserOpenRouterApiKey();
-        if (!openRouterApiKey) {
-            return { success: false, error: 'OpenRouter key required for screen context.' };
-        }
-
-        const response = await fetch(OPENROUTER_API_URL, {
-            method: 'POST',
-            headers: {
-                Authorization: `Bearer ${openRouterApiKey}`,
-                'Content-Type': 'application/json',
-                'HTTP-Referer': 'https://openrouter.ai',
-                'X-OpenRouter-Title': 'menace-agent',
+        const { fullText } = await streamAnswerWithRetry({
+            model,
+            messages,
+            eventPrefix: 'openrouter.vision',
+            deadlineOptions: VISION_DEADLINE,
+            onDisplayText: (displayText, isFirst) => {
+                sendToRenderer(isFirst ? 'new-response' : 'update-response', displayText);
             },
-            body: JSON.stringify({
-                model,
-                messages,
-                stream: true,
-                max_tokens: OPENROUTER_MAX_TOKENS,
-                ...getAnswerModelOptions(model),
-            }),
         });
 
-        if (!response.ok) {
-            const errorText = await response.text();
-            console.error('OpenRouter vision API error:', response.status, errorText);
-            logTransportEvent('openrouter.vision.http_error', { status: response.status, body: errorText });
-            return { success: false, error: `OpenRouter error: ${response.status}` };
-        }
-
-        const { fullText } = await readOpenRouterSseStream(response, 'openrouter.vision', (displayText, isFirst) => {
-            sendToRenderer(isFirst ? 'new-response' : 'update-response', displayText);
-        });
-
-        const cleanedResponse = stripThinkingTags(fullText);
+        const cleanedResponse = stripThinkingTags(fullText || '');
         const modelKey = model.split('/').pop();
         incrementCharUsage('openrouter', modelKey, prompt.length + cleanedResponse.length);
 
@@ -1034,12 +1200,17 @@ async function sendImageToOpenRouter(base64Data, prompt) {
             saveScreenAnalysis(prompt, cleanedResponse, model);
         }
 
-        console.log(`Image response completed from OpenRouter (${model})`);
+        console.log(`Image response completed (${model})`);
         return { success: true, text: cleanedResponse, model };
     } catch (error) {
-        console.error('Error sending image to OpenRouter:', error);
-        logTransportEvent('openrouter.vision.error', { error: error.message });
-        return { success: false, error: error.message };
+        console.error('Error sending image answer request:', error);
+        logTransportEvent('openrouter.vision.error', { error: error.message, status: error.status || null });
+        const partialAnswer = error.partial ? stripThinkingTags(error.partialText || '') : '';
+        if (partialAnswer) {
+            saveScreenAnalysis(prompt, partialAnswer, model);
+            return { success: true, text: partialAnswer, model, partial: true };
+        }
+        return { success: false, error: describeAnswerError(error) };
     }
 }
 
@@ -1125,6 +1296,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
             const cloudContext = buildCloudUserContext(profile, profileContext);
             await connectCloud(token, profile, cloudContext);
             sendToRenderer('session-initializing', false);
+            beginSessionPowerGuard();
             return true;
         } catch (err) {
             console.error('[Cloud] Init error:', err);
@@ -1149,6 +1321,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         const session = await initializeGeminiSession(apiKey, customPrompt, profile, language);
         if (session) {
             geminiSessionRef.current = session;
+            beginSessionPowerGuard();
             return true;
         }
         return false;
@@ -1161,7 +1334,9 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
 
         currentProviderMode = 'local';
         const success = await getLocalAi().initializeLocalSession(localLlmModel, whisperModel, profile, customPrompt);
-        if (!success) {
+        if (success) {
+            beginSessionPowerGuard();
+        } else {
             currentProviderMode = 'byok';
         }
         return success;
@@ -1173,17 +1348,16 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         }
 
         if (!hasOpenRouterKey()) {
-            sendToRenderer(
-                'update-status',
-                'Add your OpenRouter key on the home screen, or choose a pass with included AI.'
-            );
+            sendToRenderer('update-status', 'Add your OpenRouter key on the home screen, or choose a pass with included AI.');
             return false;
         }
 
         currentProviderMode = 'whisper_openrouter';
         currentSystemPrompt = resolveSystemPrompt(profile, customPrompt || '', false);
         const success = await getLocalAi().initializeWhisperOpenRouterSession(whisperModel, profile, customPrompt || '');
-        if (!success) {
+        if (success) {
+            beginSessionPowerGuard();
+        } else {
             currentProviderMode = 'byok';
             currentSystemPrompt = null;
         }
@@ -1332,9 +1506,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         if (usesLocalWhisper()) {
             try {
                 console.log(
-                    currentProviderMode === 'whisper_openrouter'
-                        ? 'Sending text via Whisper+OpenRouter path:'
-                        : 'Sending text to local Llama:',
+                    currentProviderMode === 'whisper_openrouter' ? 'Sending text via Whisper+OpenRouter path:' : 'Sending text to local Llama:',
                     text
                 );
                 return await getLocalAi().sendLocalText(text.trim());
@@ -1392,6 +1564,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
     ipcMain.handle('close-session', async event => {
         try {
             stopMacOSAudioCapture();
+            endSessionPowerGuard();
 
             if (currentProviderMode === 'cloud') {
                 closeCloud();
@@ -1470,6 +1643,8 @@ module.exports = {
     startMacOSAudioCapture,
     convertStereoToMono,
     stopMacOSAudioCapture,
+    restartMacOSAudioCapture,
+    endSessionPowerGuard,
     sendAudioToGemini,
     sendImageToGeminiHttp,
     sendToOpenRouter,

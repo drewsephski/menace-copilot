@@ -9,7 +9,7 @@ const { createWindow, updateGlobalShortcuts, applyWindowLayer } = require('./uti
 const { createUpdateController } = require('./utils/updateChecker');
 const { registerUpdateIpc } = require('./utils/updateIpc');
 const { UPDATE_REPOSITORY } = require('./config/updateSource');
-const { setupGeminiIpcHandlers, stopMacOSAudioCapture, sendToRenderer } = require('./utils/gemini');
+const { setupGeminiIpcHandlers, stopMacOSAudioCapture, restartMacOSAudioCapture, endSessionPowerGuard, sendToRenderer } = require('./utils/gemini');
 const storage = require('./storage');
 const polar = require('./utils/polar');
 const { isAllowedExternalUrl } = require('./utils/externalUrl');
@@ -18,7 +18,8 @@ const { getOpenRouterAccess, getUserOpenRouterApiKey, syncLicensedHostedAccess }
 const geminiSessionRef = { current: null };
 let mainWindow = null;
 const updater = createUpdateController({
-    app, autoUpdater,
+    app,
+    autoUpdater,
     onState: state => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app:update-status', state);
     },
@@ -64,6 +65,14 @@ app.whenReady().then(async () => {
 
     createMainWindow();
     setupGeminiIpcHandlers(geminiSessionRef);
+
+    // After sleep/wake the audio helper often keeps running but delivers nothing; recycle it.
+    const { powerMonitor } = require('electron');
+    powerMonitor.on('resume', () => {
+        if (restartMacOSAudioCapture('system resumed from sleep')) {
+            sendToRenderer('update-status', 'Resumed from sleep. Reconnecting audio...');
+        }
+    });
     setupStorageIpcHandlers();
     setupPersonalContextIpcHandlers();
     setupOpenRouterIpcHandlers();
@@ -100,6 +109,7 @@ autoUpdater.on('before-quit-for-update', () => {
 app.on('before-quit', () => {
     updater.dispose();
     stopMacOSAudioCapture();
+    endSessionPowerGuard();
     require('./utils/localai').closeLocalSession();
 });
 

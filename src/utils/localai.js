@@ -13,6 +13,9 @@ const {
     stopNativeServer,
     waitForServer,
 } = require('./native-ai-runtime');
+const { LatestTaskQueue, createStreamDeadline, createRestartPolicy, describeAnswerError } = require('./reliability');
+const { PreRollBuffer } = require('./audioPreRoll');
+const { stripNonSpeechTags } = require('./transcriptCleanup');
 
 let llamaProcess = null;
 let llamaBaseUrl = null;
@@ -29,9 +32,56 @@ let isSpeaking = false;
 let speechBuffers = [];
 let silenceFrameCount = 0;
 let speechFrameCount = 0;
+let speechPreRollBytes = 0;
+// Audio kept from just before speech is detected so the first words are not clipped.
+const PRE_ROLL_MS = 1000;
+const preRoll = new PreRollBuffer(16000 * 2 * (PRE_ROLL_MS / 1000));
 // 'llama' = fully local answers; 'openrouter' = Whisper STT + OpenRouter answers
 let answerBackend = 'llama';
-let isGeneratingAnswer = false;
+
+// Whisper can take a while on long segments with larger models, but never this long.
+const WHISPER_REQUEST_TIMEOUT_MS = 30000;
+// Local Llama needs longer than hosted models for the first prompt evaluation.
+const LLAMA_DEADLINE = { firstTokenMs: 60000, idleMs: 30000, totalMs: 180000 };
+
+// Questions heard while an answer is still streaming are queued (and merged) instead of dropped.
+const answerQueue = new LatestTaskQueue(runAnswer, {
+    merge: (pending, next) => `${pending}\n${next}`,
+    onError: error => {
+        console.error('[LocalAI] Answer failed:', error);
+        sendToRenderer('update-status', describeAnswerError(error));
+    },
+});
+
+async function runAnswer(transcription) {
+    if (!isLocalActive) return;
+    sendToRenderer('update-status', 'Generating response...');
+    const answerStartedAt = Date.now();
+    if (answerBackend === 'openrouter') {
+        console.log('[LocalAI] Routing transcription to OpenRouter:', transcription);
+        await sendToOpenRouter(transcription);
+    } else {
+        await sendToLlama(transcription);
+    }
+    console.log('[LocalAI] Answer generation latency:', `${Date.now() - answerStartedAt}ms`);
+}
+
+function enqueueAnswer(transcription) {
+    const result = answerQueue.push(transcription);
+    if (result === 'queued') {
+        console.log('[LocalAI] Queued question until the current answer finishes:', transcription);
+        sendToRenderer('update-status', 'Generating response... (next question queued)');
+    }
+    return result;
+}
+
+// Native helper supervision: restart Whisper/Llama if they die mid-session.
+const nativeRestartPolicies = {
+    whisper: createRestartPolicy({ maxRestarts: 3, windowMs: 120000, baseDelayMs: 500 }),
+    llama: createRestartPolicy({ maxRestarts: 2, windowMs: 300000, baseDelayMs: 1000 }),
+};
+let nativeServerFiles = { whisper: null, llama: null };
+let nativeRestartTimers = { whisper: null, llama: null };
 
 const VAD_MODES = {
     NORMAL: { energyThreshold: 0.01, speechFramesRequired: 3, silenceFramesRequired: 30 },
@@ -57,11 +107,7 @@ const WHISPER_HALLUCINATION_PATTERNS = [
 ];
 
 // Exact example lines from the interview system prompt — never treat as live audio.
-const PROMPT_EXAMPLE_PHRASES = [
-    'tell me about yourself',
-    "what's your experience with react?",
-    'why do you want to work here?',
-];
+const PROMPT_EXAMPLE_PHRASES = ['tell me about yourself', "what's your experience with react?", 'why do you want to work here?'];
 
 let vadConfig = VAD_MODES.VERY_AGGRESSIVE;
 let resampleRemainder = Buffer.alloc(0);
@@ -69,11 +115,7 @@ let lastAcceptedTranscription = '';
 let lastAcceptedAt = 0;
 
 function normalizeTranscription(text) {
-    return (text || '')
-        .trim()
-        .toLowerCase()
-        .replace(/[“”]/g, '"')
-        .replace(/\s+/g, ' ');
+    return (text || '').trim().toLowerCase().replace(/[“”]/g, '"').replace(/\s+/g, ' ');
 }
 
 function isHallucinatedTranscription(text) {
@@ -137,7 +179,9 @@ function processVad(pcm16kBuffer) {
 
         if (!isSpeaking && speechFrameCount >= vadConfig.speechFramesRequired) {
             isSpeaking = true;
-            speechBuffers = [];
+            const lead = preRoll.take();
+            speechPreRollBytes = lead.length;
+            speechBuffers = lead.length > 0 ? [lead] : [];
             console.log('[LocalAI] Speech started (RMS:', rms.toFixed(4), ')');
             sendToRenderer('update-status', 'Listening... (speech detected)');
         }
@@ -148,16 +192,20 @@ function processVad(pcm16kBuffer) {
         if (isSpeaking && silenceFrameCount >= vadConfig.silenceFramesRequired) {
             isSpeaking = false;
             const audioData = Buffer.concat(speechBuffers);
+            const leadBytes = speechPreRollBytes;
             speechBuffers = [];
-            console.log('[LocalAI] Speech ended, accumulated', audioData.length, 'bytes');
+            speechPreRollBytes = 0;
+            console.log('[LocalAI] Speech ended, accumulated', audioData.length, 'bytes (pre-roll', leadBytes, ')');
             sendToRenderer('update-status', 'Transcribing...');
-            handleSpeechEnd(audioData);
+            handleSpeechEnd(audioData, leadBytes);
             return;
         }
     }
 
     if (isSpeaking) {
         speechBuffers.push(Buffer.from(pcm16kBuffer));
+    } else {
+        preRoll.push(pcm16kBuffer);
     }
 }
 
@@ -194,10 +242,21 @@ async function transcribeAudio(pcm16kBuffer) {
     formData.append('temperature', '0.0');
     formData.append('language', 'en');
 
-    const response = await fetch(`${whisperBaseUrl}/inference`, {
-        method: 'POST',
-        body: formData,
-    });
+    let response;
+    try {
+        response = await fetch(`${whisperBaseUrl}/inference`, {
+            method: 'POST',
+            body: formData,
+            signal: AbortSignal.timeout(WHISPER_REQUEST_TIMEOUT_MS),
+        });
+    } catch (error) {
+        if (error.name === 'TimeoutError' || error.name === 'AbortError') {
+            // A hung Whisper server never recovers by itself; recycle it.
+            restartNativeServer('whisper', 'inference timed out');
+            throw new Error(`Whisper did not respond within ${WHISPER_REQUEST_TIMEOUT_MS / 1000}s`);
+        }
+        throw error;
+    }
 
     if (!response.ok) {
         throw new Error(`Whisper server returned HTTP ${response.status}`);
@@ -209,18 +268,21 @@ async function transcribeAudio(pcm16kBuffer) {
     return text;
 }
 
-async function handleSpeechEnd(audioData) {
+async function handleSpeechEnd(audioData, preRollBytes = 0) {
     if (!isLocalActive) return;
     const speechEndAt = Date.now();
+    // Gate on the detected speech only; the pre-roll is mostly quiet lead-in and would
+    // otherwise pad short noise past the length check and dilute the energy check.
+    const detectedSpeech = preRollBytes > 0 ? audioData.subarray(preRollBytes) : audioData;
 
     // Require ~0.75s of 16 kHz mono PCM before asking Whisper (cuts silence hallucinations).
-    if (audioData.length < 24000) {
+    if (detectedSpeech.length < 24000) {
         console.log('[LocalAI] Audio too short, skipping');
         sendToRenderer('update-status', 'Listening...');
         return;
     }
 
-    const segmentRms = calculateRms(audioData);
+    const segmentRms = calculateRms(detectedSpeech);
     if (segmentRms < vadConfig.energyThreshold * 0.85) {
         console.log('[LocalAI] Segment energy too low, skipping (RMS:', segmentRms.toFixed(4), ')');
         sendToRenderer('update-status', 'Listening...');
@@ -228,7 +290,7 @@ async function handleSpeechEnd(audioData) {
     }
 
     try {
-        const transcription = await transcribeAudio(audioData);
+        const transcription = stripNonSpeechTags(await transcribeAudio(audioData));
         console.log('[LocalAI] Speech-to-text latency:', `${Date.now() - speechEndAt}ms`);
 
         if (!transcription || transcription.length < 2) {
@@ -246,39 +308,20 @@ async function handleSpeechEnd(audioData) {
         lastAcceptedTranscription = normalizeTranscription(transcription);
         lastAcceptedAt = Date.now();
 
-        if (isGeneratingAnswer) {
-            console.log('[LocalAI] Skipping transcription while answer is generating:', transcription);
-            sendToRenderer('update-status', 'Generating response...');
-            return;
-        }
-
-        isGeneratingAnswer = true;
-        sendToRenderer('update-status', 'Generating response...');
-        const answerStartedAt = Date.now();
-        try {
-            if (answerBackend === 'openrouter') {
-                console.log('[LocalAI] Routing transcription to OpenRouter:', transcription);
-                await sendToOpenRouter(transcription);
-            } else {
-                await sendToLlama(transcription);
-            }
-            console.log('[LocalAI] Answer generation latency:', `${Date.now() - answerStartedAt}ms`);
-        } finally {
-            isGeneratingAnswer = false;
-        }
+        enqueueAnswer(transcription);
     } catch (error) {
-        isGeneratingAnswer = false;
         console.error('[LocalAI] Transcription error:', error);
         sendToRenderer('update-status', 'Transcription error: ' + error.message);
     }
 }
 
-async function readStreamingResponse(response, onText) {
+async function readStreamingResponse(response, onText, onChunk = null) {
     const decoder = new TextDecoder();
     let pendingText = '';
     let fullText = '';
 
     for await (const chunk of response.body) {
+        if (onChunk) onChunk();
         pendingText += decoder.decode(chunk, { stream: true });
         const lines = pendingText.split('\n');
         pendingText = lines.pop() || '';
@@ -289,7 +332,12 @@ async function readStreamingResponse(response, onText) {
             const data = line.slice(6).trim();
             if (!data || data === '[DONE]') continue;
 
-            const event = JSON.parse(data);
+            let event;
+            try {
+                event = JSON.parse(data);
+            } catch {
+                continue;
+            }
             const token = event.choices?.[0]?.delta?.content || '';
             if (!token) continue;
 
@@ -306,26 +354,45 @@ async function requestLlama(messages, onText) {
         throw new Error('Llama server is not running');
     }
 
-    const response = await fetch(`${llamaBaseUrl}/v1/chat/completions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            model: 'local',
-            messages,
-            stream: true,
-            max_tokens: 2048,
-            chat_template_kwargs: {
-                enable_thinking: false,
+    const deadline = createStreamDeadline(LLAMA_DEADLINE);
+    let receivedText = false;
+    try {
+        const response = await fetch(`${llamaBaseUrl}/v1/chat/completions`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model: 'local',
+                messages,
+                stream: true,
+                max_tokens: 2048,
+                chat_template_kwargs: {
+                    enable_thinking: false,
+                },
+            }),
+            signal: deadline.signal,
+        });
+
+        if (!response.ok || !response.body) {
+            const errorText = await response.text().catch(() => '');
+            throw new Error(`Llama server returned HTTP ${response.status}: ${errorText}`);
+        }
+
+        return await readStreamingResponse(
+            response,
+            text => {
+                if (!receivedText) {
+                    receivedText = true;
+                    deadline.firstToken();
+                }
+                onText(text);
             },
-        }),
-    });
-
-    if (!response.ok || !response.body) {
-        const errorText = await response.text();
-        throw new Error(`Llama server returned HTTP ${response.status}: ${errorText}`);
+            deadline.activity
+        );
+    } catch (error) {
+        throw deadline.timeoutError || error;
+    } finally {
+        deadline.dispose();
     }
-
-    return readStreamingResponse(response, onText);
 }
 
 async function sendToLlama(transcription) {
@@ -473,16 +540,85 @@ function validatePreparedNativeFiles(nativeFiles) {
     }
 }
 
+function superviseNativeProcess(kind, childProcess) {
+    childProcess.once('exit', code => {
+        const current = kind === 'whisper' ? whisperProcess : llamaProcess;
+        if (childProcess !== current || !isLocalActive) return; // stopped on purpose
+        console.error(`[LocalAI] ${kind} server exited unexpectedly (code ${code})`);
+        if (kind === 'whisper') {
+            whisperProcess = null;
+            whisperBaseUrl = null;
+        } else {
+            llamaProcess = null;
+            llamaBaseUrl = null;
+        }
+        scheduleNativeRestart(kind, `exited with code ${code}`);
+    });
+}
+
+function scheduleNativeRestart(kind, reason) {
+    if (!isLocalActive || nativeRestartTimers[kind] || !nativeServerFiles[kind]) return;
+
+    const label = kind === 'whisper' ? 'Transcription' : 'Local language model';
+    const delay = nativeRestartPolicies[kind].next();
+    if (delay === null) {
+        sendToRenderer('update-status', `${label} keeps crashing. Stop and restart the session.`);
+        return;
+    }
+
+    console.warn(`[LocalAI] Restarting ${kind} server in ${delay}ms (${reason})`);
+    sendToRenderer('update-status', `${label} stopped. Restarting...`);
+    nativeRestartTimers[kind] = setTimeout(async () => {
+        nativeRestartTimers[kind] = null;
+        if (!isLocalActive) return;
+        try {
+            const files = nativeServerFiles[kind];
+            if (kind === 'whisper') {
+                await startWhisperServer(files.executablePath, files.modelPath);
+            } else {
+                await startLlamaServer(files.executablePath, files.modelPath, files.projectorPath);
+            }
+            console.log(`[LocalAI] ${kind} server restarted`);
+            sendToRenderer('update-status', 'Listening...');
+        } catch (error) {
+            console.error(`[LocalAI] Failed to restart ${kind} server:`, error);
+            scheduleNativeRestart(kind, error.message);
+        }
+    }, delay);
+}
+
+/** Kill and restart a helper that is alive but unresponsive. */
+function restartNativeServer(kind, reason) {
+    const current = kind === 'whisper' ? whisperProcess : llamaProcess;
+    if (current) {
+        console.warn(`[LocalAI] Recycling ${kind} server: ${reason}`);
+        current.kill('SIGKILL'); // the exit handler schedules the restart
+    } else {
+        scheduleNativeRestart(kind, reason);
+    }
+}
+
+function clearNativeRestartTimers() {
+    for (const kind of Object.keys(nativeRestartTimers)) {
+        clearTimeout(nativeRestartTimers[kind]);
+        nativeRestartTimers[kind] = null;
+    }
+}
+
 async function startWhisperServer(executablePath, modelPath) {
+    nativeServerFiles.whisper = { executablePath, modelPath };
     const port = await getAvailablePort();
-    whisperBaseUrl = `http://127.0.0.1:${port}`;
-    whisperProcess = startNativeServer({
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const childProcess = startNativeServer({
         executablePath,
         arguments: ['-m', modelPath, '--host', '127.0.0.1', '--port', String(port)],
         name: 'Whisper',
     });
+    whisperProcess = childProcess;
+    superviseNativeProcess('whisper', childProcess);
 
-    await waitForServer(`${whisperBaseUrl}/`, whisperProcess, 120000);
+    await waitForServer(`${baseUrl}/`, childProcess, 120000);
+    whisperBaseUrl = baseUrl;
 }
 
 async function startLlamaServer(executablePath, modelPath, projectorPath) {
@@ -493,6 +629,7 @@ async function startLlamaServer(executablePath, modelPath, projectorPath) {
         throw new Error(`Vision model path is invalid: ${projectorPath}`);
     }
 
+    nativeServerFiles.llama = { executablePath, modelPath, projectorPath };
     const port = await getAvailablePort();
     const argumentsList = [
         '--host',
@@ -513,14 +650,17 @@ async function startLlamaServer(executablePath, modelPath, projectorPath) {
         argumentsList.push('-ngl', '99');
     }
 
-    llamaBaseUrl = `http://127.0.0.1:${port}`;
-    llamaProcess = startNativeServer({
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const childProcess = startNativeServer({
         executablePath,
         arguments: argumentsList,
         name: 'Llama',
     });
+    llamaProcess = childProcess;
+    superviseNativeProcess('llama', childProcess);
 
-    await waitForServer(`${llamaBaseUrl}/health`, llamaProcess, 30 * 60 * 1000);
+    await waitForServer(`${baseUrl}/health`, childProcess, 30 * 60 * 1000);
+    llamaBaseUrl = baseUrl;
 }
 
 function resetSpeechState() {
@@ -528,8 +668,10 @@ function resetSpeechState() {
     speechBuffers = [];
     silenceFrameCount = 0;
     speechFrameCount = 0;
+    speechPreRollBytes = 0;
+    preRoll.clear();
     resampleRemainder = Buffer.alloc(0);
-    isGeneratingAnswer = false;
+    answerQueue.clear();
     lastAcceptedTranscription = '';
     lastAcceptedAt = 0;
 }
@@ -543,12 +685,7 @@ async function initializeLocalSession(model, whisperModel, profile, customPrompt
         answerBackend = 'llama';
         initializationController = new AbortController();
         llamaCacheSnapshot = getDirectoryEntries(path.join(getModelsDirectory(), 'llama'));
-        currentSystemPrompt = buildSessionSystemPrompt(
-            profile,
-            customPrompt,
-            false,
-            personalContextStorage.getPersonalContext()
-        );
+        currentSystemPrompt = buildSessionSystemPrompt(profile, customPrompt, false, personalContextStorage.getPersonalContext());
         llamaModel = model;
 
         const nativeFiles = await prepareNativeFiles(model, whisperModel, initializationController.signal);
@@ -599,12 +736,7 @@ async function initializeWhisperOpenRouterSession(whisperModel, profile, customP
         closeLocalSession();
         answerBackend = 'openrouter';
         initializationController = new AbortController();
-        currentSystemPrompt = buildSessionSystemPrompt(
-            profile,
-            customPrompt,
-            false,
-            personalContextStorage.getPersonalContext()
-        );
+        currentSystemPrompt = buildSessionSystemPrompt(profile, customPrompt, false, personalContextStorage.getPersonalContext());
 
         const whisperFiles = await prepareWhisperFiles(whisperModel, initializationController.signal);
         if (!whisperFiles.whisperBinaryPath || !fs.existsSync(whisperFiles.whisperBinaryPath)) {
@@ -639,10 +771,7 @@ async function initializeWhisperOpenRouterSession(whisperModel, profile, customP
         closeLocalSession();
         sendToRenderer('local-ai-download-progress', { active: false });
         sendToRenderer('session-initializing', false);
-        sendToRenderer(
-            'update-status',
-            wasCancelled ? 'Whisper download cancelled' : 'Whisper + OpenRouter error: ' + error.message
-        );
+        sendToRenderer('update-status', wasCancelled ? 'Whisper download cancelled' : 'Whisper + OpenRouter error: ' + error.message);
         return false;
     }
 }
@@ -658,6 +787,9 @@ function processLocalAudio(monoChunk24k) {
 
 function closeLocalSession() {
     isLocalActive = false;
+    clearNativeRestartTimers();
+    nativeServerFiles = { whisper: null, llama: null };
+    for (const policy of Object.values(nativeRestartPolicies)) policy.reset();
     answerBackend = 'llama';
     initializationController?.abort();
     initializationController = null;
@@ -697,31 +829,13 @@ async function sendLocalText(text) {
         return { success: false, error: 'No active local session' };
     }
 
-    if (answerBackend === 'openrouter') {
-        try {
-            if (isGeneratingAnswer) {
-                return { success: false, error: 'Already generating a response' };
-            }
-            isGeneratingAnswer = true;
-            await sendToOpenRouter(text);
-            return { success: true };
-        } catch (error) {
-            return { success: false, error: error.message };
-        } finally {
-            isGeneratingAnswer = false;
-        }
-    }
-
-    if (!llamaProcess) {
+    if (answerBackend !== 'openrouter' && !llamaProcess) {
         return { success: false, error: 'No active local language model' };
     }
 
-    try {
-        await sendToLlama(text);
-        return { success: true };
-    } catch (error) {
-        return { success: false, error: error.message };
-    }
+    // Typed questions share the voice queue so they never collide with an in-flight answer.
+    enqueueAnswer(text.trim());
+    return { success: true };
 }
 
 async function sendLocalImage(base64Data, prompt) {
