@@ -6,6 +6,7 @@ const {
     MAX_TOTAL_CHARS,
     MAX_IMAGE_CHARS,
     getProductionModel,
+    getFallbackModel,
     getAnswerModelOptions,
     clampTemperature,
     clampMaxTokens,
@@ -101,10 +102,12 @@ function validateChatRequest(body) {
     }
 
     const model = getProductionModel();
+    const fallbackModel = getFallbackModel(model);
     return {
         ok: true,
         payload: {
             model,
+            ...(fallbackModel ? { models: [model, fallbackModel] } : {}),
             ...getAnswerModelOptions(model),
             messages: body.messages,
             stream: body.stream !== false,

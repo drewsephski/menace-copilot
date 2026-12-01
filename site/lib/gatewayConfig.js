@@ -94,6 +94,18 @@ function getProductionModel() {
     return DEFAULT_MODEL;
 }
 
+/**
+ * Optional second model OpenRouter tries when the primary errors or is unavailable.
+ * Opt-in via MENACE_GATEWAY_FALLBACK_MODEL so an invalid id can never break production.
+ */
+function getFallbackModel(primary) {
+    const configured = typeof process.env.MENACE_GATEWAY_FALLBACK_MODEL === 'string' ? process.env.MENACE_GATEWAY_FALLBACK_MODEL.trim() : '';
+    if (!configured || configured === primary || !ALLOWED_MODELS.has(configured)) {
+        return null;
+    }
+    return configured;
+}
+
 function resolveModel(_requested) {
     return getProductionModel();
 }
@@ -122,6 +134,7 @@ module.exports = {
     clampTemperature,
     clampMaxTokens,
     getProductionModel,
+    getFallbackModel,
     getAnswerModelOptions,
     resolveModel,
 };

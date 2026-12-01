@@ -61,21 +61,12 @@ describe('quotaStore', () => {
     });
 
     test('quota estimate uses conservative output reserve, not full generation ceiling', () => {
-        const shortMessageEstimate = quotaStore.estimateRequestTokens(
-            [{ role: 'user', content: 'Hello' }],
-            4096
-        );
+        const shortMessageEstimate = quotaStore.estimateRequestTokens([{ role: 'user', content: 'Hello' }], 4096);
         assert.ok(shortMessageEstimate < 500, 'short Menace answers should not reserve 4096 output tokens');
 
-        const largeInputEstimate = quotaStore.estimateRequestTokens(
-            [{ role: 'user', content: 'x'.repeat(40_000) }],
-            4096
-        );
+        const largeInputEstimate = quotaStore.estimateRequestTokens([{ role: 'user', content: 'x'.repeat(40_000) }], 4096);
         assert.ok(largeInputEstimate > 9_000, 'large inputs should count toward quota');
-        assert.ok(
-            quotaStore.estimateQuotaOutputTokens(4096) < 4096,
-            'quota output reserve must stay below generation ceiling'
-        );
+        assert.ok(quotaStore.estimateQuotaOutputTokens(4096) < 4096, 'quota output reserve must stay below generation ceiling');
     });
 
     test('allows requests in fail-open mode when quota storage is not configured', async () => {
@@ -106,5 +97,38 @@ describe('quotaStore', () => {
 
         assert.equal(result.allowed, false);
         assert.equal(result.reason, 'quota_storage_unavailable');
+    });
+    test('returns 503-style unavailable instead of throwing when the database host is gone', async () => {
+        global.fetch = async () => {
+            const error = new TypeError('fetch failed');
+            error.cause = Object.assign(new Error('getaddrinfo ENOTFOUND example.upstash.io'), { code: 'ENOTFOUND' });
+            throw error;
+        };
+        process.env.MENACE_QUOTA_FAIL_OPEN = '0';
+
+        const result = await quotaStore.checkAndConsumeQuota({
+            licenseKey: 'MENACE_dead_store',
+            messages: [{ role: 'user', content: 'Hello' }],
+            maxTokens: 256,
+        });
+
+        assert.equal(result.allowed, false);
+        assert.equal(result.reason, 'quota_storage_unavailable');
+    });
+
+    test('allows the request when the database host is gone and fail-open is enabled', async () => {
+        global.fetch = async () => {
+            throw new TypeError('fetch failed');
+        };
+        process.env.MENACE_QUOTA_FAIL_OPEN = '1';
+
+        const result = await quotaStore.checkAndConsumeQuota({
+            licenseKey: 'MENACE_dead_store_open',
+            messages: [{ role: 'user', content: 'Hello' }],
+            maxTokens: 256,
+        });
+
+        assert.equal(result.allowed, true);
+        assert.equal(result.degraded, true);
     });
 });

@@ -50,31 +50,41 @@ function allowWithoutQuotaStorage({ licenseKey, messages, maxTokens }) {
     };
 }
 
+const REDIS_TIMEOUT_MS = 2500;
+
 async function redisCommand(command) {
     const config = getRedisConfig();
     if (!config) {
         return { unavailable: true };
     }
 
-    const response = await fetch(config.url, {
-        method: 'POST',
-        headers: {
-            Authorization: `Bearer ${config.token}`,
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(command),
-    });
+    // A missing/archived database or a DNS failure must degrade to "unavailable",
+    // never throw: an unhandled error here crashes the function for every request.
+    try {
+        const response = await fetch(config.url, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${config.token}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(command),
+            signal: AbortSignal.timeout(REDIS_TIMEOUT_MS),
+        });
 
-    if (!response.ok) {
+        if (!response.ok) {
+            return { unavailable: true };
+        }
+
+        const payload = await response.json();
+        if (payload.error) {
+            return { unavailable: true };
+        }
+
+        return { unavailable: false, result: payload.result };
+    } catch (error) {
+        console.error('[gateway] quota storage request failed:', error?.cause?.code || error?.name || error?.message);
         return { unavailable: true };
     }
-
-    const payload = await response.json();
-    if (payload.error) {
-        return { unavailable: true };
-    }
-
-    return { unavailable: false, result: payload.result };
 }
 
 function utcDayKey() {
