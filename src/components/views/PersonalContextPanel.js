@@ -1,6 +1,7 @@
 import { html, css, LitElement } from '../../assets/lit-core-2.7.4.min.js';
 import { clickableControlStyles, unifiedPageStyles } from './sharedPageStyles.js';
 import { buildChatGPTPersonalContextExportPrompt } from '../../utils/personalContext/importPrompt.esm.js';
+import { PERSONAL_CONTEXT_SCHEMA } from '../../utils/personalContext/constants.esm.js';
 import '../ui/uiButton.js';
 import '../ui/uiConfirmDialog.js';
 import '../ui/uiToast.js';
@@ -225,6 +226,27 @@ export class PersonalContextPanel extends LitElement {
                 margin-bottom: var(--space-xs);
             }
 
+            .voice-area {
+                min-height: 90px;
+                resize: vertical;
+                line-height: 1.45;
+            }
+
+            .voice-area.samples {
+                min-height: 220px;
+            }
+
+            .voice-field {
+                display: flex;
+                flex-direction: column;
+                gap: var(--space-xs);
+                margin-bottom: var(--space-sm);
+            }
+
+            .voice-sample {
+                white-space: pre-wrap;
+            }
+
             .paste-area {
                 width: 100%;
                 min-height: 200px;
@@ -330,6 +352,11 @@ export class PersonalContextPanel extends LitElement {
         _toastMessage: { state: true },
         _toastVariant: { state: true },
         _clearConfirmOpen: { state: true },
+        _voiceSamplesText: { state: true },
+        _voicePhrasesText: { state: true },
+        _voiceAvoidText: { state: true },
+        _voiceErrors: { state: true },
+        _loadingVoice: { state: true },
     };
 
     constructor() {
@@ -356,6 +383,11 @@ export class PersonalContextPanel extends LitElement {
         this._toastMessage = '';
         this._toastVariant = 'success';
         this._clearConfirmOpen = false;
+        this._voiceSamplesText = '';
+        this._voicePhrasesText = '';
+        this._voiceAvoidText = '';
+        this._voiceErrors = [];
+        this._loadingVoice = false;
         this._toastTimer = null;
         this._modalOverlayActive = false;
         this._handleEscapeKeydown = event => {
@@ -401,10 +433,7 @@ export class PersonalContextPanel extends LitElement {
         if (changedProperties.has('_modalMode')) {
             this._setModalOverlayActive(Boolean(this._modalMode));
         }
-        if (
-            changedProperties.has('_importStep') ||
-            (changedProperties.has('_modalMode') && this._modalMode === 'import' && this._importStep === 2)
-        ) {
+        if (changedProperties.has('_importStep') || (changedProperties.has('_modalMode') && this._modalMode === 'import' && this._importStep === 2)) {
             this._syncPasteTextarea();
         }
     }
@@ -494,7 +523,153 @@ export class PersonalContextPanel extends LitElement {
         this._previewErrors = [];
         this._viewContext = null;
         this._promptCopied = false;
+        this._voiceErrors = [];
         this.requestUpdate();
+    }
+
+    async _openVoiceEditor() {
+        if (this._loadingVoice) {
+            return;
+        }
+        this._loadingVoice = true;
+        this.requestUpdate();
+        try {
+            const context = await cheatingDaddy.storage.getPersonalContext();
+            const voice = context?.voice || {};
+            this._voiceSamplesText = (voice.samples || []).join('\n\n');
+            this._voicePhrasesText = (voice.phrases || []).join('\n');
+            this._voiceAvoidText = (voice.avoidPhrases || []).join('\n');
+            this._voiceErrors = [];
+            this._modalMode = 'voice';
+        } finally {
+            this._loadingVoice = false;
+            this.requestUpdate();
+        }
+    }
+
+    _splitLines(text) {
+        return (text || '')
+            .split('\n')
+            .map(line => line.trim())
+            .filter(Boolean);
+    }
+
+    async _handleSaveVoice() {
+        if (this._loadingVoice) {
+            return;
+        }
+        this._loadingVoice = true;
+        this._voiceErrors = [];
+        this.requestUpdate();
+        try {
+            const voice = {
+                // A blank line separates one example from the next.
+                samples: (this._voiceSamplesText || '')
+                    .split(/\n\s*\n/)
+                    .map(sample => sample.trim())
+                    .filter(Boolean),
+                phrases: this._splitLines(this._voicePhrasesText),
+                avoidPhrases: this._splitLines(this._voiceAvoidText),
+            };
+
+            const existing = await cheatingDaddy.storage.getPersonalContext();
+            const hasFacts = (this._metadata?.factCount || 0) > 0;
+            const isEmpty = voice.samples.length === 0 && voice.phrases.length === 0 && voice.avoidPhrases.length === 0;
+
+            if (isEmpty && !hasFacts) {
+                await cheatingDaddy.storage.clearPersonalContext();
+            } else {
+                const base = existing || { schema: PERSONAL_CONTEXT_SCHEMA, generatedAt: null, source: 'manual' };
+                const result = await cheatingDaddy.storage.setPersonalContext({ ...base, voice }, { sourceOverride: base.source || 'manual' });
+                if (!result.success) {
+                    this._voiceErrors = result.errors || [result.error || 'Could not save your voice'];
+                    this._showToast(this._voiceErrors[0], 'error', 4500);
+                    return;
+                }
+                const dropped = (result.warnings || []).filter(
+                    warning => warning.startsWith('Skipped') || warning.startsWith('Rejected') || warning.includes('keeps at most')
+                );
+                if (dropped.length) {
+                    this._showToast(dropped[0], 'error', 5000);
+                }
+            }
+
+            this._closeModal();
+            this._showToast('Voice saved. New sessions will sound like you.', 'success');
+            await this._refreshMetadata();
+        } finally {
+            this._loadingVoice = false;
+            this.requestUpdate();
+        }
+    }
+
+    _renderVoiceModal() {
+        return html`
+            <div class="modal-backdrop" @click=${e => e.target === e.currentTarget && this._closeModal()}>
+                <div
+                    class="modal-panel"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="personal-context-voice-title"
+                    @click=${e => e.stopPropagation()}
+                >
+                    <div id="personal-context-voice-title" class="modal-title">Your voice</div>
+                    <div class="modal-body">
+                        <div class="form-help">
+                            Paste a few things you have actually said or written, exactly as you would say them. Menace copies your tone, length and
+                            phrasing from these, not their topics.
+                        </div>
+                        <div class="voice-field">
+                            <label class="paste-label" for="voice-samples">Example answers (leave a blank line between examples, up to 12)</label>
+                            <textarea
+                                id="voice-samples"
+                                class="control voice-area samples"
+                                spellcheck="true"
+                                placeholder=${"Honestly the biggest thing for me was just getting the team unblocked. I'd rather ship something rough on Friday than polish it for three weeks.\n\nYeah so the way I think about it is..."}
+                                .value=${this._voiceSamplesText}
+                                @input=${e => {
+                                    this._voiceSamplesText = e.target.value;
+                                }}
+                                @contextmenu=${e => e.stopPropagation()}
+                            ></textarea>
+                        </div>
+                        <div class="voice-field">
+                            <label class="paste-label" for="voice-phrases">Phrases you use a lot (one per line)</label>
+                            <textarea
+                                id="voice-phrases"
+                                class="control voice-area"
+                                placeholder=${'honestly\nthe way I see it\nmakes sense'}
+                                .value=${this._voicePhrasesText}
+                                @input=${e => {
+                                    this._voicePhrasesText = e.target.value;
+                                }}
+                                @contextmenu=${e => e.stopPropagation()}
+                            ></textarea>
+                        </div>
+                        <div class="voice-field">
+                            <label class="paste-label" for="voice-avoid">Words you never say (one per line)</label>
+                            <textarea
+                                id="voice-avoid"
+                                class="control voice-area"
+                                placeholder=${'leverage\nsynergy\ncircle back'}
+                                .value=${this._voiceAvoidText}
+                                @input=${e => {
+                                    this._voiceAvoidText = e.target.value;
+                                }}
+                                @contextmenu=${e => e.stopPropagation()}
+                            ></textarea>
+                        </div>
+                        ${this._voiceErrors.length ? html`<div class="error-text">${this._voiceErrors.join(' ')}</div>` : ''}
+                    </div>
+                    <div class="personal-actions">
+                        <ui-button variant="default" ?loading=${this._loadingVoice} loading-label="Saving…" @ui-click=${this._handleSaveVoice}
+                            >Save voice</ui-button
+                        >
+                        <ui-button variant="ghost" ?disabled=${this._loadingVoice} @ui-click=${this._closeModal}>Cancel</ui-button>
+                    </div>
+                </div>
+            </div>
+        `;
     }
 
     _loadImportPrompt() {
@@ -585,7 +760,8 @@ export class PersonalContextPanel extends LitElement {
                     ? html`
                           <details class="prompt-preview">
                               <summary>Preview copied text (optional)</summary>
-                              <pre class="prompt-preview-text" tabindex="0" role="region" aria-label="Copied prompt preview">${this._importPrompt}</pre>
+                              <pre class="prompt-preview-text" tabindex="0" role="region" aria-label="Copied prompt preview">
+${this._importPrompt}</pre>
                           </details>
                       `
                     : ''
@@ -595,8 +771,8 @@ export class PersonalContextPanel extends LitElement {
                     variant="secondary"
                     ?disabled=${this._loadingCopy}
                     @ui-click=${() => {
-                    this._importStep = 2;
-                }}
+                        this._importStep = 2;
+                    }}
                 >
                     Next: Paste ChatGPT’s response
                 </ui-button>
@@ -712,7 +888,15 @@ export class PersonalContextPanel extends LitElement {
         this._loadingImport = true;
         this.requestUpdate();
         try {
-            const result = await cheatingDaddy.storage.setPersonalContext(this._preview, {
+            // Re-importing facts must not wipe voice samples the user typed in by hand.
+            let toSave = this._preview;
+            if (!this._preview.voice?.samples?.length) {
+                const existing = await cheatingDaddy.storage.getPersonalContext();
+                if (existing?.voice?.samples?.length) {
+                    toSave = { ...this._preview, voice: existing.voice };
+                }
+            }
+            const result = await cheatingDaddy.storage.setPersonalContext(toSave, {
                 sourceOverride: this._preview.source || 'manual',
             });
 
@@ -814,6 +998,28 @@ export class PersonalContextPanel extends LitElement {
             }
         }
 
+        if (context.voice?.samples?.length) {
+            categories.push(html`
+                <div class="view-category">
+                    <div class="view-category-title">Your voice · examples</div>
+                    ${context.voice.samples.map(sample => html`<div class="view-fact voice-sample">${sample}</div>`)}
+                </div>
+            `);
+        }
+        for (const [key, label] of [
+            ['phrases', 'Your voice · phrases you use'],
+            ['avoidPhrases', 'Your voice · never say'],
+        ]) {
+            if (context.voice?.[key]?.length) {
+                categories.push(html`
+                    <div class="view-category">
+                        <div class="view-category-title">${label}</div>
+                        <div class="view-fact">${context.voice[key].join(', ')}</div>
+                    </div>
+                `);
+            }
+        }
+
         if (context.communication) {
             for (const key of COMMUNICATION_KEYS) {
                 const entries = context.communication[key];
@@ -830,7 +1036,13 @@ export class PersonalContextPanel extends LitElement {
 
         return html`
             <div class="modal-backdrop" @click=${e => e.target === e.currentTarget && this._closeModal()}>
-                <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="personal-context-view-title" @click=${e => e.stopPropagation()}>
+                <div
+                    class="modal-panel"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="personal-context-view-title"
+                    @click=${e => e.stopPropagation()}
+                >
                     <div id="personal-context-view-title" class="modal-title">Personal Context</div>
                     <div class="modal-body">
                         <div class="view-grid">${categories}</div>
@@ -854,7 +1066,13 @@ export class PersonalContextPanel extends LitElement {
     _renderImportModal() {
         return html`
             <div class="modal-backdrop" @click=${e => e.target === e.currentTarget && this._closeModal()}>
-                <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="personal-context-import-title" @click=${e => e.stopPropagation()}>
+                <div
+                    class="modal-panel"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="personal-context-import-title"
+                    @click=${e => e.stopPropagation()}
+                >
                     <div id="personal-context-import-title" class="modal-title">Import Personal Context</div>
                     <div class="modal-body">
                         ${this._importStep === 1 ? this._renderChatGptStep() : ''} ${this._importStep === 2 ? this._renderPasteStep() : ''}
@@ -879,7 +1097,9 @@ export class PersonalContextPanel extends LitElement {
                                                 </ul>`
                                               : ''
                                       }
-                                      <div class="form-help">Importing replaces any existing Personal Context snapshot (does not append duplicates).</div>
+                                      <div class="form-help">
+                                          Importing replaces any existing Personal Context snapshot (does not append duplicates).
+                                      </div>
                                       <div class="personal-actions">
                                           <ui-button
                                               variant="default"
@@ -916,6 +1136,10 @@ export class PersonalContextPanel extends LitElement {
             return this._renderImportModal();
         }
 
+        if (this._modalMode === 'voice') {
+            return this._renderVoiceModal();
+        }
+
         return this._renderViewModal();
     }
 
@@ -936,7 +1160,9 @@ export class PersonalContextPanel extends LitElement {
                     metadata.exists
                         ? html`
                               <div class="personal-summary">
-                                  <div>${metadata.factCount} facts</div>
+                                  <div>
+                                      ${metadata.factCount} facts${metadata.voiceSampleCount ? ` · ${metadata.voiceSampleCount} voice examples` : ''}
+                                  </div>
                                   <div class="personal-meta">
                                       Imported from ${SOURCE_LABELS[metadata.source] || metadata.source || 'Unknown'} · Updated
                                       ${this._formatUpdatedDate(metadata)}
@@ -960,6 +1186,25 @@ export class PersonalContextPanel extends LitElement {
                               </div>
                           `
                 }
+                <div class="personal-summary">
+                    <div class="surface-subtitle">Your voice</div>
+                    <div class="form-help">
+                        ${
+                            metadata.voiceSampleCount
+                                ? `Answers are written to sound like your ${metadata.voiceSampleCount} example${metadata.voiceSampleCount === 1 ? '' : 's'}.`
+                                : 'Add a few things you have actually said so answers sound like you, not like an assistant.'
+                        }
+                    </div>
+                </div>
+                <div class="personal-actions">
+                    <ui-button
+                        variant=${metadata.voiceSampleCount ? 'outline' : 'default'}
+                        ?loading=${this._loadingVoice && this._modalMode !== 'voice'}
+                        loading-label="Loading…"
+                        @ui-click=${this._openVoiceEditor}
+                        >${metadata.voiceSampleCount ? 'Edit voice' : 'Add your voice'}</ui-button
+                    >
+                </div>
                 ${
                     this._statusMessage
                         ? html`<div class="status ${this._statusType === 'success' ? 'success' : 'error'}">${this._statusMessage}</div>`
@@ -972,7 +1217,7 @@ export class PersonalContextPanel extends LitElement {
             <ui-confirm-dialog
                 ?open=${this._clearConfirmOpen}
                 title="Clear personal context?"
-                description="This removes your saved facts from this Mac. You can import context again anytime."
+                description="This removes your saved facts and voice examples from this Mac. You can add them again anytime."
                 confirm-label="Clear"
                 cancel-label="Cancel"
                 tone="delete"

@@ -6,6 +6,8 @@ const {
     ALLOWED_CONFIDENCE,
     FACT_ARRAY_KEYS,
     COMMUNICATION_KEYS,
+    VOICE_KEYS,
+    VOICE_LIMITS,
     ALLOWED_TOP_LEVEL_KEYS,
     LIMITS,
 } = require('./constants');
@@ -163,6 +165,78 @@ function normalizeCommunication(rawValue, warnings, counters) {
     return communication;
 }
 
+function emptyVoice() {
+    return { samples: [], phrases: [], avoidPhrases: [] };
+}
+
+function normalizeVoiceList(rawValue, key, warnings) {
+    if (rawValue === undefined || rawValue === null) {
+        return [];
+    }
+    if (!Array.isArray(rawValue)) {
+        warnings.push(`voice.${key} must be an array of strings; ignored.`);
+        return [];
+    }
+
+    const { maxItems, maxLength } = VOICE_LIMITS[key];
+    const seen = new Set();
+    const items = [];
+    for (const entry of rawValue) {
+        if (typeof entry !== 'string') {
+            warnings.push(`Skipped a non-text entry in voice.${key}.`);
+            continue;
+        }
+        const text = entry.replace(/\r\n/g, '\n').trim();
+        if (!text || seen.has(text.toLowerCase())) {
+            continue;
+        }
+        if (text.length > maxLength) {
+            warnings.push(`Skipped a voice.${key} entry longer than ${maxLength} characters.`);
+            continue;
+        }
+        if (isInstructionShapedFact(text)) {
+            warnings.push(`Rejected instruction-shaped voice.${key} entry: "${text.slice(0, 60)}${text.length > 60 ? '...' : ''}"`);
+            continue;
+        }
+        if (items.length >= maxItems) {
+            warnings.push(`voice.${key} keeps at most ${maxItems} entries; the rest were dropped.`);
+            break;
+        }
+        seen.add(text.toLowerCase());
+        items.push(text);
+    }
+    return items;
+}
+
+function normalizeVoice(rawValue, warnings) {
+    if (rawValue === undefined || rawValue === null) {
+        return emptyVoice();
+    }
+    if (typeof rawValue !== 'object' || Array.isArray(rawValue)) {
+        warnings.push('voice must be an object; ignored.');
+        return emptyVoice();
+    }
+
+    const voice = {};
+    for (const key of VOICE_KEYS) {
+        voice[key] = normalizeVoiceList(rawValue[key], key, warnings);
+    }
+    for (const key of Object.keys(rawValue)) {
+        if (!VOICE_KEYS.includes(key)) {
+            warnings.push(`Unknown voice field "${key}" ignored.`);
+        }
+    }
+    return voice;
+}
+
+function countVoiceItems(context) {
+    const voice = context?.voice;
+    if (!voice || typeof voice !== 'object') {
+        return 0;
+    }
+    return VOICE_KEYS.reduce((total, key) => total + (Array.isArray(voice[key]) ? voice[key].length : 0), 0);
+}
+
 function extractJsonFromImportText(text) {
     if (typeof text !== 'string') {
         return { error: 'Import text must be a string.' };
@@ -224,10 +298,12 @@ function getPresentCategories(context) {
         }
     }
 
+    if (countVoiceItems(context) > 0) {
+        present.push('voice');
+    }
+
     if (context.communication) {
-        const hasCommunication = COMMUNICATION_KEYS.some(
-            key => Array.isArray(context.communication[key]) && context.communication[key].length > 0
-        );
+        const hasCommunication = COMMUNICATION_KEYS.some(key => Array.isArray(context.communication[key]) && context.communication[key].length > 0);
         if (hasCommunication) {
             present.push('communication');
         }
@@ -292,13 +368,14 @@ function validateAndNormalizePersonalContext(raw, { sourceOverride } = {}) {
     }
 
     normalized.communication = normalizeCommunication(raw.communication, warnings, counters);
+    normalized.voice = normalizeVoice(raw.voice, warnings);
 
     if (errors.length > 0) {
         return { ok: false, errors, warnings };
     }
 
-    if (counters.total === 0) {
-        errors.push('Import must include at least one fact.');
+    if (counters.total === 0 && countVoiceItems(normalized) === 0) {
+        errors.push('Import must include at least one fact or voice sample.');
         return { ok: false, errors, warnings };
     }
 
@@ -318,6 +395,8 @@ function buildPersonalContextMetadata(context) {
             generatedAt: null,
             importedAt: null,
             factCount: 0,
+            voiceSampleCount: 0,
+            voicePhraseCount: 0,
             categories: [],
         };
     }
@@ -328,6 +407,8 @@ function buildPersonalContextMetadata(context) {
         generatedAt: context.generatedAt || null,
         importedAt: context.importedAt || null,
         factCount: countFacts(context),
+        voiceSampleCount: context.voice?.samples?.length || 0,
+        voicePhraseCount: (context.voice?.phrases?.length || 0) + (context.voice?.avoidPhrases?.length || 0),
         categories: getPresentCategories(context),
     };
 }
@@ -346,6 +427,7 @@ module.exports = {
     validateAndNormalizePersonalContext,
     extractJsonFromImportText,
     countFacts,
+    countVoiceItems,
     getPresentCategories,
     buildPersonalContextMetadata,
 };

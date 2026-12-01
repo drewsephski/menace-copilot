@@ -1,6 +1,6 @@
 'use strict';
 
-const { FACT_ARRAY_KEYS, COMMUNICATION_KEYS, PROFILE_CATEGORY_MAP, CATEGORY_LABELS, LIMITS } = require('./constants');
+const { FACT_ARRAY_KEYS, COMMUNICATION_KEYS, PROFILE_CATEGORY_MAP, CATEGORY_LABELS, LIMITS, VOICE_LIMITS } = require('./constants');
 
 function normalizeProfileForRender(profile) {
     if (!profile || profile === 'exam') {
@@ -149,8 +149,55 @@ function renderPersonalContextForProfile(personalContext, profile) {
     return trimRenderedSectionsToBudget(sections, LIMITS.maxRenderedChars);
 }
 
+function hasVoice(personalContext) {
+    const voice = personalContext?.voice;
+    return Boolean(voice && Array.isArray(voice.samples) && voice.samples.length > 0);
+}
+
+/**
+ * Renders the user's own words as style examples. Samples come first and are kept whole;
+ * whatever does not fit the voice budget is dropped from the end rather than cut mid-answer.
+ */
+function renderVoiceBlock(personalContext) {
+    const voice = personalContext?.voice;
+    if (!voice || typeof voice !== 'object') {
+        return '';
+    }
+
+    const parts = [];
+    let used = 0;
+    const budget = VOICE_LIMITS.maxRenderedChars;
+    const fits = text => used + text.length <= budget;
+
+    const samples = Array.isArray(voice.samples) ? voice.samples : [];
+    const sampleLines = [];
+    for (const sample of samples) {
+        const block = `<example>\n${sample}\n</example>`;
+        if (!fits(block)) break;
+        sampleLines.push(block);
+        used += block.length + 1;
+    }
+    if (sampleLines.length > 0) {
+        parts.push(`How the user actually talks (their own words):\n${sampleLines.join('\n')}`);
+    }
+
+    const phraseLine = (label, list) => {
+        if (!Array.isArray(list) || list.length === 0) return;
+        const line = `${label}: ${list.map(item => `"${item}"`).join(', ')}`;
+        if (!fits(line)) return;
+        parts.push(line);
+        used += line.length + 1;
+    };
+    phraseLine('Phrases the user naturally uses', voice.phrases);
+    phraseLine('Words and phrases the user never says', voice.avoidPhrases);
+
+    return parts.join('\n\n');
+}
+
 module.exports = {
     renderPersonalContextForProfile,
+    renderVoiceBlock,
+    hasVoice,
     formatFactLine,
     trimRenderedSectionsToBudget,
 };
