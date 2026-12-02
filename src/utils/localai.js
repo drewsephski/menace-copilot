@@ -15,7 +15,7 @@ const {
 } = require('./native-ai-runtime');
 const { LatestTaskQueue, createStreamDeadline, createRestartPolicy, describeAnswerError } = require('./reliability');
 const { PreRollBuffer } = require('./audioPreRoll');
-const { stripNonSpeechTags } = require('./transcriptCleanup');
+const { stripNonSpeechTags, isLikelyHallucination, normalizeTranscription } = require('./transcriptCleanup');
 
 let llamaProcess = null;
 let llamaBaseUrl = null;
@@ -91,46 +91,13 @@ const VAD_MODES = {
     VERY_AGGRESSIVE: { energyThreshold: 0.028, speechFramesRequired: 4, silenceFramesRequired: 8 },
 };
 
-// Common Whisper hallucinations (especially tiny.en) on silence / UI noise / music.
-const WHISPER_HALLUCINATION_PATTERNS = [
-    /^tell me about yourself\.?$/i,
-    /^thanks for watching\.?$/i,
-    /^thank you for watching\.?$/i,
-    /^thank you\.?$/i,
-    /^thanks\.?$/i,
-    /^please subscribe\.?$/i,
-    /^subscribe to (my|the) channel\.?$/i,
-    /^like and subscribe\.?$/i,
-    /^\[?\s*(music|applause|silence|blank_audio|inaudible)\s*\]?$/i,
-    /^(you|the end|goodbye|bye)\.?$/i,
-    /^\.+$/,
-];
-
-// Exact example lines from the interview system prompt — never treat as live audio.
-const PROMPT_EXAMPLE_PHRASES = ['tell me about yourself', "what's your experience with react?", 'why do you want to work here?'];
-
 let vadConfig = VAD_MODES.VERY_AGGRESSIVE;
 let resampleRemainder = Buffer.alloc(0);
 let lastAcceptedTranscription = '';
 let lastAcceptedAt = 0;
 
-function normalizeTranscription(text) {
-    return (text || '').trim().toLowerCase().replace(/[“”]/g, '"').replace(/\s+/g, ' ');
-}
-
 function isHallucinatedTranscription(text) {
-    const normalized = normalizeTranscription(text);
-    if (!normalized || normalized.length < 3) return true;
-    if (WHISPER_HALLUCINATION_PATTERNS.some(pattern => pattern.test(normalized))) return true;
-    if (PROMPT_EXAMPLE_PHRASES.includes(normalized.replace(/["']/g, ''))) return true;
-
-    // Reject near-instant repeats of the same line (common with tiny Whisper loops).
-    const now = Date.now();
-    if (normalized === lastAcceptedTranscription && now - lastAcceptedAt < 15000) {
-        return true;
-    }
-
-    return false;
+    return isLikelyHallucination(text, { lastText: lastAcceptedTranscription, lastAt: lastAcceptedAt });
 }
 
 function resample24kTo16k(inputBuffer) {
@@ -300,7 +267,7 @@ async function handleSpeechEnd(audioData, preRollBytes = 0) {
         }
 
         if (isHallucinatedTranscription(transcription)) {
-            console.log('[LocalAI] Ignoring hallucinated / example transcription:', transcription);
+            console.log('[LocalAI] Ignoring hallucinated transcription:', transcription);
             sendToRenderer('update-status', 'Listening...');
             return;
         }
