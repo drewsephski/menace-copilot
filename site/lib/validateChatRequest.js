@@ -3,6 +3,7 @@
 const {
     MAX_MESSAGES,
     MAX_MESSAGE_CHARS,
+    MAX_SYSTEM_MESSAGE_CHARS,
     MAX_TOTAL_CHARS,
     MAX_IMAGE_CHARS,
     getProductionModel,
@@ -67,7 +68,7 @@ function validateChatRequest(body) {
         if (imageChars > MAX_IMAGE_CHARS) {
             return { ok: false, status: 400, error: 'Image too large' };
         }
-        if (textChars > MAX_MESSAGE_CHARS) {
+        if (textChars > (role === 'system' ? MAX_SYSTEM_MESSAGE_CHARS : MAX_MESSAGE_CHARS)) {
             return { ok: false, status: 400, error: 'Message too large' };
         }
 

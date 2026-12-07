@@ -85,6 +85,39 @@ describe('hosted gateway request validation', () => {
         assert.match(result.error, /too large/i);
     });
 
+    test('accepts a full interview system prompt with maximum personal context and voice samples', () => {
+        const { buildSystemPrompt } = require('../prompts');
+        const fact = 'Built and shipped a multi-tenant agent platform with Stripe billing and workspace permissions. ';
+        const system = buildSystemPrompt({
+            profile: 'interview',
+            personalContext: {
+                facts: Array.from({ length: 80 }, (_, i) => ({ text: `${fact}${i}`, category: 'projects' })),
+                voice: { samples: Array.from({ length: 12 }, () => 'Honestly I just like shipping things fast and fixing what breaks. '.repeat(4)) },
+            },
+            profileContext: 'Job description and notes. '.repeat(150),
+        });
+        assert.ok(system.length > 12000, `fixture should exceed the old 12k cap, got ${system.length}`);
+
+        const result = validateChatRequest({
+            messages: [
+                { role: 'system', content: system },
+                { role: 'user', content: 'Tell me about a time you debugged a hard production issue.' },
+            ],
+        });
+        assert.equal(result.ok, true, result.error);
+    });
+
+    test('still rejects an oversized system message', () => {
+        const result = validateChatRequest({
+            messages: [
+                { role: 'system', content: 'x'.repeat(30000) },
+                { role: 'user', content: 'hi' },
+            ],
+        });
+        assert.equal(result.ok, false);
+        assert.match(result.error, /too large/i);
+    });
+
     test('accepts vision messages with base64 image payloads', () => {
         const result = validateChatRequest({
             messages: [

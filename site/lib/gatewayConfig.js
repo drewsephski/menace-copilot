@@ -16,6 +16,9 @@ const ALLOWED_MODELS = new Set([
 const DEFAULT_MODEL = 'anthropic/claude-haiku-5.5';
 const MAX_MESSAGES = 24;
 const MAX_MESSAGE_CHARS = 12000;
+// The system message carries the app's instructions plus the user's personal context, voice
+// samples and session notes, so it gets more room than a single user or assistant turn.
+const MAX_SYSTEM_MESSAGE_CHARS = 24000;
 const MAX_TOTAL_CHARS = 48000;
 const MAX_IMAGE_CHARS = 2_000_000;
 const MAX_OUTPUT_TOKENS = 4096;
@@ -122,6 +125,7 @@ module.exports = {
     DEFAULT_MODEL,
     MAX_MESSAGES,
     MAX_MESSAGE_CHARS,
+    MAX_SYSTEM_MESSAGE_CHARS,
     MAX_TOTAL_CHARS,
     MAX_IMAGE_CHARS,
     MAX_OUTPUT_TOKENS,
