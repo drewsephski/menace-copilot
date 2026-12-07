@@ -1,6 +1,6 @@
 # Desktop updates
 
-Menace Agent 1.0.1 introduced the in-app installer. Version 1.0.2 improves update error guidance and voice response latency. Version 1.0.3 adds request deadlines and retries, helper-process recovery, no longer clips the start of spoken questions, and lets answers match the user's own voice. Version 1.0.4 stops common interview questions such as "Tell me about yourself" from being discarded as transcription glitches. Version 1.0.5 switches answers to Claude Haiku 5.5 for faster responses. Apps older than 1.0.1 still need a one-time manual installation because they do not include the installer.
+Menace Agent 1.0.1 introduced the in-app installer. Version 1.0.2 improves update error guidance and voice response latency. Version 1.0.3 adds request deadlines and retries, helper-process recovery, no longer clips the start of spoken questions, and lets answers match the user's own voice. Version 1.0.4 stops common interview questions such as "Tell me about yourself" from being discarded as transcription glitches. Version 1.0.5 switches answers to Claude Haiku 5.5 for faster responses. Version 1.0.6 gives fuller, structured interview answers. Apps older than 1.0.1 still need a one-time manual installation because they do not include the installer.
 
 ## Release contract
 
