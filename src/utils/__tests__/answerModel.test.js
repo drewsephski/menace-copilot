@@ -7,11 +7,15 @@ const { DEFAULT_ANSWER_MODEL, getAnswerModelOptions } = require('../../config/an
 const gateway = require('../../../site/lib/gatewayConfig');
 const storage = require('../../storage');
 
-test('desktop and independently deployed gateway share the GLM model policy', () => {
-    assert.equal(DEFAULT_ANSWER_MODEL, 'z-ai/glm-5.3-flash');
+test('desktop and independently deployed gateway share the Claude Haiku model policy', () => {
+    assert.equal(DEFAULT_ANSWER_MODEL, 'anthropic/claude-haiku-5.5');
     assert.equal(DEFAULT_ANSWER_MODEL, gateway.DEFAULT_MODEL);
-    assert.deepEqual(getAnswerModelOptions(DEFAULT_ANSWER_MODEL), { reasoning: { effort: 'low', exclude: true } });
+    assert.ok(gateway.ALLOWED_MODELS.has(DEFAULT_ANSWER_MODEL));
+    assert.deepEqual(getAnswerModelOptions(DEFAULT_ANSWER_MODEL), {});
     assert.deepEqual(getAnswerModelOptions(DEFAULT_ANSWER_MODEL), gateway.getAnswerModelOptions(gateway.DEFAULT_MODEL));
+    // GLM still gets low reasoning if someone selects it.
+    assert.deepEqual(getAnswerModelOptions('z-ai/glm-5.3-flash'), { reasoning: { effort: 'low', exclude: true } });
+    assert.deepEqual(gateway.getAnswerModelOptions('z-ai/glm-5.3-flash'), { reasoning: { effort: 'low', exclude: true } });
     assert.deepEqual(getAnswerModelOptions('custom/model'), {});
 });
 
@@ -35,18 +39,31 @@ describe('answer model storage migration', () => {
     });
 
     function seed(model) {
-        fs.writeFileSync(path.join(tempDir, 'config.json'), JSON.stringify({
-            configVersion: 1, onboarded: true, openrouterDefaultsV2: true, openrouterDefaultsV3: true,
-            openrouterModel: model, layout: 'compact',
-        }));
+        fs.writeFileSync(
+            path.join(tempDir, 'config.json'),
+            JSON.stringify({
+                configVersion: 1,
+                onboarded: true,
+                openrouterDefaultsV2: true,
+                openrouterDefaultsV3: true,
+                openrouterModel: model,
+                layout: 'compact',
+            })
+        );
     }
 
-    test('new installations default to GLM', () => {
+    test('new installations default to Claude Haiku', () => {
         storage.initializeStorage();
         assert.equal(storage.getConfig().openrouterModel, DEFAULT_ANSWER_MODEL);
     });
 
-    for (const model of [undefined, 'google/gemini-2.5-flash', 'google/gemini-2.5-flash-lite', 'google/gemini-3.5-flash-lite']) {
+    for (const model of [
+        undefined,
+        'google/gemini-2.5-flash',
+        'google/gemini-2.5-flash-lite',
+        'google/gemini-3.5-flash-lite',
+        'z-ai/glm-5.3-flash',
+    ]) {
         test(`upgrades previous default ${model} without resetting user data`, () => {
             seed(model);
             fs.mkdirSync(path.join(tempDir, 'history'));
@@ -57,6 +74,7 @@ describe('answer model storage migration', () => {
             assert.equal(config.onboarded, true);
             assert.equal(config.layout, 'compact');
             assert.equal(config.openrouterDefaultsV4, true);
+            assert.equal(config.openrouterDefaultsV5, true);
             assert.equal(fs.readFileSync(path.join(tempDir, 'history', 'session.json'), 'utf8'), '{"preserved":true}');
         });
     }

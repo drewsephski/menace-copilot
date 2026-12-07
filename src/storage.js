@@ -234,6 +234,20 @@ function migrateOpenRouterGlmDefaults() {
     writeJsonFile(getConfigPath(), next);
 }
 
+// Haiku 5.5 replaced GLM 5.3 Flash as the default answer model (faster first words).
+function migrateOpenRouterHaikuDefaults() {
+    const saved = readJsonFile(getConfigPath(), {});
+    if (saved.openrouterDefaultsV5) {
+        return;
+    }
+
+    const next = { ...saved, openrouterDefaultsV5: true };
+    if (!next.openrouterModel || next.openrouterModel === 'z-ai/glm-5.3-flash') {
+        next.openrouterModel = DEFAULT_CONFIG.openrouterModel;
+    }
+    writeJsonFile(getConfigPath(), next);
+}
+
 // Initialize storage - call this on app startup
 function initializeStorage() {
     if (needsReset()) {
@@ -247,6 +261,7 @@ function initializeStorage() {
         migrateOpenRouterDefaults();
         migrateOpenRouterFlashDefaults();
         migrateOpenRouterGlmDefaults();
+        migrateOpenRouterHaikuDefaults();
         migrateProfileContexts();
         migrateFontSizePreference();
         migrateCredentialsFile(getCredentialsPath());

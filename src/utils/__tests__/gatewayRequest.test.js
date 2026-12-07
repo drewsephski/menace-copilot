@@ -2,15 +2,7 @@ const { describe, test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
 
-const validateChatRequest = require(path.join(
-    __dirname,
-    '..',
-    '..',
-    '..',
-    'site',
-    'lib',
-    'validateChatRequest.js'
-)).validateChatRequest;
+const validateChatRequest = require(path.join(__dirname, '..', '..', '..', 'site', 'lib', 'validateChatRequest.js')).validateChatRequest;
 const { MAX_IMAGE_CHARS } = require(path.join(__dirname, '..', '..', '..', 'site', 'lib', 'gatewayConfig'));
 
 describe('hosted gateway request validation', () => {
@@ -32,8 +24,8 @@ describe('hosted gateway request validation', () => {
         });
 
         assert.equal(result.ok, true);
-        assert.equal(result.payload.model, 'z-ai/glm-5.3-flash');
-        assert.deepEqual(result.payload.reasoning, { effort: 'low', exclude: true });
+        assert.equal(result.payload.model, 'anthropic/claude-haiku-5.5');
+        assert.equal('reasoning' in result.payload, false);
         assert.equal(result.payload.temperature, 1);
         assert.equal(result.payload.max_tokens, 4096);
     });
@@ -45,7 +37,7 @@ describe('hosted gateway request validation', () => {
         });
 
         assert.equal(result.ok, true);
-        assert.equal(result.payload.model, 'z-ai/glm-5.3-flash');
+        assert.equal(result.payload.model, 'anthropic/claude-haiku-5.5');
     });
 
     test('does not allow clients to increase reasoning effort or expose reasoning', () => {
@@ -56,7 +48,7 @@ describe('hosted gateway request validation', () => {
             include_reasoning: true,
         });
         assert.equal(result.ok, true);
-        assert.deepEqual(result.payload.reasoning, { effort: 'low', exclude: true });
+        assert.equal('reasoning' in result.payload, false);
         assert.equal('reasoning_effort' in result.payload, false);
         assert.equal('include_reasoning' in result.payload, false);
     });
@@ -68,11 +60,11 @@ describe('hosted gateway request validation', () => {
         assert.equal('reasoning' in result.payload, false);
     });
 
-    test('falls back to GLM for an unsupported server override', () => {
+    test('falls back to Claude Haiku for an unsupported server override', () => {
         process.env.MENACE_GATEWAY_MODEL = 'unknown/model';
         const result = validateChatRequest({ messages: [{ role: 'user', content: 'Hello' }] });
-        assert.equal(result.payload.model, 'z-ai/glm-5.3-flash');
-        assert.deepEqual(result.payload.reasoning, { effort: 'low', exclude: true });
+        assert.equal(result.payload.model, 'anthropic/claude-haiku-5.5');
+        assert.equal('reasoning' in result.payload, false);
     });
 
     test('rejects arbitrary provider parameters', () => {
@@ -111,8 +103,8 @@ describe('hosted gateway request validation', () => {
         });
 
         assert.equal(result.ok, true);
-        assert.equal(result.payload.model, 'z-ai/glm-5.3-flash');
-        assert.deepEqual(result.payload.reasoning, { effort: 'low', exclude: true });
+        assert.equal(result.payload.model, 'anthropic/claude-haiku-5.5');
+        assert.equal('reasoning' in result.payload, false);
     });
 
     test('rejects vision messages when image payload exceeds image limit', () => {
