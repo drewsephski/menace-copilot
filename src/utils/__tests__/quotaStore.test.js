@@ -49,6 +49,35 @@ describe('quotaStore', () => {
         assert.notEqual(hash, 'MENACE_test_key');
     });
 
+    test('an unlimited license skips the daily caps but keeps the per-minute limit', async () => {
+        const licenseKey = 'MENACE_owner';
+        process.env.MENACE_UNLIMITED_LICENSE_HASHES = ` ${quotaStore.hashLicenseKey(licenseKey)} , not-a-hash`;
+        try {
+            const today = new Date().toISOString().slice(0, 10);
+            const hash = quotaStore.hashLicenseKey(licenseKey);
+            counters.set(`menace:daytok:${hash}:${today}`, 10_000_000);
+            counters.set(`menace:dayreq:${hash}:${today}`, 10_000);
+            const request = { licenseKey, messages: [{ role: 'user', content: 'Hi' }], maxTokens: 256 };
+
+            const allowed = await quotaStore.checkAndConsumeQuota(request);
+            assert.equal(allowed.allowed, true);
+            assert.equal(allowed.unlimited, true);
+
+            counters.set(`menace:rpm:${hash}`, 1000);
+            const burst = await quotaStore.checkAndConsumeQuota(request);
+            assert.equal(burst.allowed, false);
+            assert.equal(burst.reason, 'rate_limit_exceeded');
+
+            const other = quotaStore.hashLicenseKey('MENACE_customer');
+            counters.set(`menace:daytok:${other}:${today}`, 10_000_000);
+            const customer = await quotaStore.checkAndConsumeQuota({ ...request, licenseKey: 'MENACE_customer' });
+            assert.equal(customer.allowed, false);
+            assert.equal(customer.reason, 'daily_token_budget_exceeded');
+        } finally {
+            delete process.env.MENACE_UNLIMITED_LICENSE_HASHES;
+        }
+    });
+
     test('allows requests under quota limits', async () => {
         const result = await quotaStore.checkAndConsumeQuota({
             licenseKey: 'MENACE_allowed',

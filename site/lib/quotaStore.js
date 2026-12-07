@@ -14,6 +14,20 @@ function hashLicenseKey(licenseKey) {
     return crypto.createHash('sha256').update(String(licenseKey)).digest('hex');
 }
 
+/**
+ * Licenses exempt from the daily request and token caps (the owner's own pass), as a
+ * comma-separated list of SHA-256 license hashes. Only hashes are stored, never raw keys.
+ * The per-minute burst limit still applies so a runaway client cannot drain credits.
+ */
+function getUnlimitedLicenseHashes() {
+    return new Set(
+        String(process.env.MENACE_UNLIMITED_LICENSE_HASHES || '')
+            .split(',')
+            .map(value => value.trim().toLowerCase())
+            .filter(value => /^[0-9a-f]{64}$/.test(value))
+    );
+}
+
 function getRedisConfig() {
     const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
     const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
@@ -150,6 +164,10 @@ async function checkAndConsumeQuota({ licenseKey, messages, maxTokens }) {
         return { allowed: false, reason: 'rate_limit_exceeded', retryAfterSec };
     }
 
+    if (getUnlimitedLicenseHashes().has(licenseHash)) {
+        return { allowed: true, licenseHash, estimatedTokens, retryAfterSec: 0, unlimited: true };
+    }
+
     const dayRequests = await redisCommand(['INCR', dayRequestsKey]);
     if (dayRequests.unavailable) {
         return { allowed: false, reason: 'quota_storage_unavailable', retryAfterSec: 0 };
@@ -190,6 +208,7 @@ module.exports = {
     estimateQuotaOutputTokens,
     estimateRequestTokens,
     checkAndConsumeQuota,
+    getUnlimitedLicenseHashes,
     getRedisConfig,
     isQuotaStorageConfigured,
     isQuotaFailOpenEnabled,
