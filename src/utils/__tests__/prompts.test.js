@@ -202,3 +202,33 @@ describe('buildSystemPrompt structure', () => {
         assert.match(prompt, /\(No additional session context provided\.\)/);
     });
 });
+
+describe('interview answer style', () => {
+    test('interview prompts structure answers and allow 30–45 second replies', () => {
+        const prompt = buildSystemPrompt('interview', '', false);
+        const reminder = prompt.slice(prompt.indexOf('## Final reminder'));
+
+        assert.match(prompt, /First sentence answers the question directly/);
+        assert.match(prompt, /Behavioral questions/);
+        assert.match(prompt, /Multi-part questions: answer each part/);
+        assert.match(reminder, /60–120 words/);
+        assert.doesNotMatch(reminder, /usually under 60 words/);
+        assert.match(prompt, /Never fabricate/);
+    });
+
+    test('interview length rule still applies when the user has voice samples', () => {
+        const prompt = buildSystemPrompt({
+            profile: 'interview',
+            personalContext: { voice: { samples: ['Honestly I just like shipping stuff fast.'] } },
+        });
+        const reminder = prompt.slice(prompt.indexOf('## Final reminder'));
+        assert.match(reminder, /60–120 words/);
+    });
+
+    test('other profiles keep the short default reply length', () => {
+        const prompt = buildSystemPrompt('meeting', '', false);
+        const reminder = prompt.slice(prompt.indexOf('## Final reminder'));
+        assert.match(reminder, /usually under 60 words/);
+        assert.doesNotMatch(reminder, /60–120 words/);
+    });
+});
