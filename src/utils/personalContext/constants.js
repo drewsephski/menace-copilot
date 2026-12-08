@@ -33,20 +33,22 @@ const VOICE_LIMITS = {
 
 const ALLOWED_TOP_LEVEL_KEYS = new Set(['schema', 'generatedAt', 'source', 'importedAt', ...FACT_ARRAY_KEYS, 'communication', 'voice']);
 
+// Project facts carry the detail interviewers dig into (stack, architecture, decisions,
+// hard problems), so facts can be long and the rendered budget leaves room for them.
 const LIMITS = {
-    maxImportBytes: 100_000,
+    maxImportBytes: 200_000,
     maxFactsTotal: 200,
     maxFactsPerCategory: 50,
-    maxFactLength: 500,
-    maxRenderedChars: 2500,
+    maxFactLength: 2000,
+    maxRenderedChars: 14000,
 };
 
 const PROFILE_CATEGORY_MAP = {
-    interview: ['identity', 'background', 'skills', 'career', 'projects', 'goals', 'communication'],
+    interview: ['identity', 'projects', 'skills', 'career', 'background', 'goals', 'communication'],
     sales: ['identity', 'career', 'projects', 'communication', 'preferences'],
     meeting: ['identity', 'career', 'projects', 'goals', 'recurringContext', 'communication'],
     negotiation: ['identity', 'goals', 'preferences', 'constraints', 'communication'],
-    presentation: ['identity', 'background', 'skills', 'career', 'projects', 'communication'],
+    presentation: ['identity', 'projects', 'skills', 'career', 'background', 'communication'],
     custom: [...FACT_ARRAY_KEYS, 'communication'],
 };
 

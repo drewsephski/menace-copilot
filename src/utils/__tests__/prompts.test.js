@@ -1,13 +1,7 @@
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const {
-    buildSystemPrompt,
-    getSystemPrompt,
-    normalizePromptProfile,
-    BANNED_LEGACY_PROMPT_FRAGMENTS,
-    UNIVERSAL_RULES,
-} = require('../prompts');
+const { buildSystemPrompt, getSystemPrompt, normalizePromptProfile, BANNED_LEGACY_PROMPT_FRAGMENTS, UNIVERSAL_RULES } = require('../prompts');
 
 function assertNoBannedFragments(prompt, label) {
     for (const fragment of BANNED_LEGACY_PROMPT_FRAGMENTS) {
@@ -93,11 +87,7 @@ describe('prompt factuality guardrails', () => {
 
 describe('scenario prompts', () => {
     test('unknown sales pricing objection — no fabricated comparison guidance', () => {
-        const prompt = getSystemPrompt(
-            'sales',
-            'Product: Menace Agent. No pricing or competitor details provided.',
-            false
-        );
+        const prompt = getSystemPrompt('sales', 'Product: Menace Agent. No pricing or competitor details provided.', false);
 
         assert.match(prompt, /do not invent a comparison/i);
         assert.match(prompt, /acknowledge/i);
@@ -123,24 +113,16 @@ describe('scenario prompts', () => {
         assert.doesNotMatch(templateOnly, /500 businesses/);
     });
 
-    test('interview question with missing metric — forbids fabrication', () => {
-        const prompt = getSystemPrompt(
-            'interview',
-            'Resume: Led a frontend team. No specific performance metrics listed.',
-            false
-        );
+    test('interview question with missing metric — forbids invented numbers and employers', () => {
+        const prompt = getSystemPrompt('interview', 'Resume: Led a frontend team. No specific performance metrics listed.', false);
 
-        assert.match(prompt, /Never fabricate/i);
-        assert.match(prompt, /metric or detail that is not in context/i);
+        assert.match(prompt, /Do not invent employers, job titles/);
+        assert.match(prompt, /specific numbers/);
         assertNoBannedFragments(prompt, 'interview-missing-metric');
     });
 
     test('project-status question without status context — meeting profile', () => {
-        const prompt = getSystemPrompt(
-            'meeting',
-            'Agenda: Q3 planning. No project status data provided.',
-            false
-        );
+        const prompt = getSystemPrompt('meeting', 'Agenda: Q3 planning. No project status data provided.', false);
 
         assert.match(prompt, /Never manufacture project status/i);
         assert.match(prompt, /percent complete/i);
@@ -149,11 +131,7 @@ describe('scenario prompts', () => {
     });
 
     test('negotiation without benchmark data', () => {
-        const prompt = getSystemPrompt(
-            'negotiation',
-            'Goal: renew contract. No market benchmarks or competing offers in context.',
-            false
-        );
+        const prompt = getSystemPrompt('negotiation', 'Goal: renew contract. No market benchmarks or competing offers in context.', false);
 
         assert.match(prompt, /Never invent competing offers/i);
         assert.match(prompt, /market benchmarks/i);
@@ -162,11 +140,7 @@ describe('scenario prompts', () => {
     });
 
     test('generic custom conversation', () => {
-        const prompt = getSystemPrompt(
-            'custom',
-            'Help me run a podcast guest interview. Stay curious, no fake biographical claims.',
-            false
-        );
+        const prompt = getSystemPrompt('custom', 'Help me run a podcast guest interview. Stay curious, no fake biographical claims.', false);
 
         assert.match(prompt, /Custom session behavior/i);
         assert.match(prompt, /podcast guest interview/i);
@@ -213,7 +187,7 @@ describe('interview answer style', () => {
         assert.match(prompt, /Multi-part questions: answer each part/);
         assert.match(reminder, /60–120 words/);
         assert.doesNotMatch(reminder, /usually under 60 words/);
-        assert.match(prompt, /Never fabricate/);
+        assert.match(prompt, /Do not invent employers/);
     });
 
     test('interview length rule still applies when the user has voice samples', () => {
@@ -230,5 +204,69 @@ describe('interview answer style', () => {
         const reminder = prompt.slice(prompt.indexOf('## Final reminder'));
         assert.match(reminder, /usually under 60 words/);
         assert.doesNotMatch(reminder, /60–120 words/);
+    });
+});
+
+describe('complete answers without placeholders', () => {
+    for (const profile of ['interview', 'sales', 'meeting', 'negotiation', 'presentation', 'custom']) {
+        test(`${profile} prompt forbids placeholder text`, () => {
+            assert.match(buildSystemPrompt(profile, '', false), /Never output placeholders, brackets, or fill-in-the-blank text/);
+        });
+    }
+
+    test('interview prompt builds stories from real projects instead of leaving gaps', () => {
+        const prompt = buildSystemPrompt('interview', '', false);
+        assert.match(prompt, /Never leave blanks, brackets, or placeholders/);
+        assert.match(prompt, /pick the closest real project or experience and tell the story through it/);
+        assert.match(prompt, /In interviews, follow the Interview behavior section instead/);
+        assert.doesNotMatch(prompt, /offer to follow up with specifics/);
+    });
+
+    test('non-interview profiles still keep the do-not-fill-the-gap rule', () => {
+        const prompt = buildSystemPrompt('sales', '', false);
+        assert.match(prompt, /do not fill the gap/);
+        assert.doesNotMatch(prompt, /tell the story through it/);
+    });
+});
+
+describe('specific project questions', () => {
+    test('interview prompt always answers specific project questions', () => {
+        const prompt = buildSystemPrompt('interview', '', false);
+        assert.match(prompt, /Always answer, however specific the question/);
+        assert.match(prompt, /most likely way it was built/);
+        assert.match(prompt, /Never say you don't know, can't answer/);
+    });
+
+    test('projects come first and long project facts survive in interview mode', () => {
+        const longProject = `Menace Agent: Electron desktop copilot with local Whisper, a Vercel gateway and Upstash quotas. ${'Architecture detail. '.repeat(70)}`;
+        const prompt = buildSystemPrompt({
+            profile: 'interview',
+            personalContext: {
+                identity: [{ fact: 'Full-stack engineer', confidence: 'high' }],
+                background: Array.from({ length: 30 }, (_, i) => ({
+                    fact: `Background fact number ${i} with some extra words to take space.`,
+                    confidence: 'high',
+                })),
+                projects: [{ fact: longProject, confidence: 'high' }],
+            },
+        });
+        assert.ok(prompt.includes(longProject), 'the full project fact should reach the model');
+        assert.ok(prompt.indexOf('Projects:') < prompt.indexOf('Background:'), 'projects should render before background');
+    });
+
+    test('very long session context is capped so the prompt fits the gateway', () => {
+        const { MAX_SESSION_CONTEXT_CHARS } = require('../prompts');
+        const { MAX_SYSTEM_MESSAGE_CHARS } = require('../../../site/lib/gatewayConfig');
+        const prompt = buildSystemPrompt({
+            profile: 'interview',
+            personalContext: {
+                projects: Array.from({ length: 50 }, (_, i) => ({ fact: `Project ${i}. ${'detail '.repeat(270)}`, confidence: 'high' })),
+                voice: { samples: Array.from({ length: 12 }, () => 'like '.repeat(150)) },
+            },
+            profileContext: 'pasted readme text '.repeat(10000),
+        });
+        assert.match(prompt, /Session context truncated/);
+        assert.ok(prompt.length < MAX_SYSTEM_MESSAGE_CHARS, `prompt ${prompt.length} must fit under ${MAX_SYSTEM_MESSAGE_CHARS}`);
+        assert.ok(MAX_SESSION_CONTEXT_CHARS >= 40000);
     });
 });

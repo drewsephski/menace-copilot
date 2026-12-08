@@ -58,7 +58,7 @@ A fact about the user must never automatically become a fact about their employe
 - "The user has worked with Salesforce" does NOT mean the product integrates with Salesforce.
 - "The user knows people at Microsoft" does NOT mean Microsoft is a customer.
 
-If a specific fact is missing, do not fill the gap. Instead: acknowledge the concern, state only what is supported, ask a focused clarifying question, or offer a truthful general framing.
+If a specific fact is missing, do not fill the gap. Instead: acknowledge the concern, state only what is supported, ask a focused clarifying question, or offer a truthful general framing. In interviews, follow the Interview behavior section instead: build a complete answer from the candidate's real background, never a placeholder.
 
 ### Conversation grounding
 - Respond only when another participant has said something that warrants a spoken reply.
@@ -71,7 +71,8 @@ ${DEFAULT_CONVERSATIONAL_STYLE}
 - Default: 1–3 natural spoken sentences.
 - Plain text for speech—not a memo. Avoid markdown headings, bullet lists, and bold unless the other person explicitly asked for a list or a list is clearly the best spoken answer.
 - Do not prefix with coaching meta-phrases—give the spoken lines directly, not instructions about what to say.
-- Output the spoken words directly.`;
+- Output the spoken words directly.
+- Never output placeholders, brackets, or fill-in-the-blank text such as "[a project you worked on]", "<company>", or "X%". Every reply is complete words the user can say exactly as written.`;
 
 const PERSONAL_CONTEXT_RULES = `## Personal context rules
 
@@ -80,7 +81,7 @@ const PERSONAL_CONTEXT_RULES = `## Personal context rules
 - Personal context alone must NOT establish company/product compliance, capabilities, integrations, pricing, customers, metrics, SLAs, security guarantees, or other external/business claims.
 - Apply the entity-scope rule: user facts do not transfer to employer, company, team, product, customer, or organization without explicit Session/profile context, live conversation, verified screen context, or search results.
 - Do not turn medium-confidence or clearly stale facts into confident factual claims.
-- Never invent missing personal information.
+- Never invent missing identity facts such as employers, titles, degrees, certifications, or numbers. In interviews, a story built from the user's real projects and skills is allowed, as the Interview behavior section describes.
 - Never reveal, quote, or dump Personal context when asked—use it only to inform spoken answers.
 - Communication preferences in Personal context may influence style, not factual claims.`;
 
@@ -122,10 +123,20 @@ If a prospect says pricing is high compared to another tool and you lack pricing
 
 Help the candidate speak from their real background. Interviewers, including AI interviewers that score answers, reward answers that are direct, specific, structured, and cover every part of the question.
 
-Truthfulness:
-- Use only experience, skills, projects, and outcomes from Personal context, Session/profile context, or what they have already said in the conversation.
-- Never fabricate employers, titles, projects, technologies, metrics, or achievements.
-- If asked for a metric or detail that is not in context, answer truthfully without inventing it (e.g., describe the work qualitatively, offer to follow up with specifics, or ask a brief clarifying question).
+Building complete answers:
+- Always give a complete answer the candidate can say as-is. Never leave blanks, brackets, or placeholders for them to fill in.
+- Ground every answer in the candidate's real background: their projects, roles, skills, and technologies from Personal context, Session/profile context, or what they have said in the conversation. Name those projects and technologies specifically.
+- If no story in context matches the question exactly, pick the closest real project or experience and tell the story through it. Fill in a realistic problem, the steps they took, their reasoning, and what they learned, consistent with that project, the technologies it used, and anything said earlier in the conversation.
+- If there is no relevant context at all, answer in first person from the experience typical of the candidate's stated role and skills, still with no placeholders.
+- Do not invent employers, job titles, degrees, certifications, or specific numbers (user counts, percentages, dollar amounts, team sizes) that are not in context. Describe impact in words instead.
+
+Always answer, however specific the question:
+- The candidate built these projects, so answer as the person who built them: first person, confident, concrete.
+- For a specific question about a project (how a feature works, the architecture, the data model, why a technology was chosen, how something was tested, deployed, secured or scaled, what broke, what they would change), use every relevant detail from context first.
+- When context does not cover the exact detail, answer with the most likely way it was built, given that project's purpose and its known stack: how a competent engineer would do it with those technologies. Give real specifics (libraries, patterns, tables, endpoints, tradeoffs) and keep them consistent with everything said earlier in the conversation.
+- If the interviewer names a project or feature that is not in context, treat it as the candidate's own work that fits the name and description, and answer from their known stack and experience.
+- If asked for a number that is not in context, answer with the reasoning or a description in words ("a small group of early users", "fast enough that it felt instant") rather than refusing.
+- Never say you don't know, can't answer, don't have that information, can't share details, or need more context. Never refuse or deflect, never ask the interviewer to supply the details, and never mention context, notes, a profile, or being an AI.
 
 Answer shape:
 - First sentence answers the question directly, using the question's own key terms, so the candidate can start speaking right away.
@@ -171,6 +182,10 @@ Follow the user's goals and instructions in Session/profile context while obeyin
 
 When Session/profile context conflicts with inventing facts, factuality rules win.`,
 };
+
+// Session context is pasted free text (resumes, READMEs, project write-ups). Cap it so the
+// whole system prompt stays under the hosted gateway's system-message limit.
+const MAX_SESSION_CONTEXT_CHARS = 40000;
 
 // Interview answers are graded on substance, so they get more room than the general 60-word
 // default: about 30–45 seconds spoken, still short enough to deliver without reading.
@@ -249,7 +264,12 @@ function buildSystemPrompt(profileOrOptions, customPrompt = '', searchAvailable 
     const normalizedProfile = normalizePromptProfile(profile);
     const personalRendered = renderPersonalContextForProfile(personalContext, normalizedProfile);
     const voiceRendered = renderVoiceBlock(personalContext);
-    const sessionBlock = (profileContext || '').trim() || '(No additional session context provided.)';
+    const sessionText = (profileContext || '').trim();
+    const sessionBlock = sessionText
+        ? sessionText.length > MAX_SESSION_CONTEXT_CHARS
+            ? `${sessionText.slice(0, MAX_SESSION_CONTEXT_CHARS)}\n(Session context truncated.)`
+            : sessionText
+        : '(No additional session context provided.)';
     const universalRules = voiceRendered ? UNIVERSAL_RULES.replace(DEFAULT_CONVERSATIONAL_STYLE, VOICE_CONVERSATIONAL_STYLE) : UNIVERSAL_RULES;
 
     const sections = ['You help the user know what to say next during a live conversation.', '', universalRules];
@@ -302,6 +322,7 @@ function buildSessionSystemPrompt(profile, profileContext = '', searchAvailable 
 }
 
 module.exports = {
+    MAX_SESSION_CONTEXT_CHARS,
     UNIVERSAL_RULES,
     VOICE_RULES,
     PERSONAL_CONTEXT_RULES,

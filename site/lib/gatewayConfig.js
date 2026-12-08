@@ -18,8 +18,8 @@ const MAX_MESSAGES = 24;
 const MAX_MESSAGE_CHARS = 12000;
 // The system message carries the app's instructions plus the user's personal context, voice
 // samples and session notes, so it gets more room than a single user or assistant turn.
-const MAX_SYSTEM_MESSAGE_CHARS = 24000;
-const MAX_TOTAL_CHARS = 48000;
+const MAX_SYSTEM_MESSAGE_CHARS = 80000;
+const MAX_TOTAL_CHARS = 120000;
 const MAX_IMAGE_CHARS = 2_000_000;
 const MAX_OUTPUT_TOKENS = 4096;
 // Conservative pre-generation quota reserve for Menace's intentionally concise spoken answers.

@@ -34,8 +34,7 @@ export const SESSION_PROFILES = {
         shortLabel: 'Sales',
         description: 'Handle objections, answer questions, and keep the conversation moving.',
         contextLabel: 'Give Menace the details it shouldn\u2019t guess.',
-        contextPlaceholder:
-            'Product, ICP, pricing, proof points, common objections, competitors, constraints...',
+        contextPlaceholder: 'Product, ICP, pricing, proof points, common objections, competitors, constraints...',
         listeningText: 'Listening \u00b7 Sales Call',
         startLabel: 'Start Sales Call',
         recommendedAudioMode: 'speaker_only',
@@ -59,7 +58,8 @@ export const SESSION_PROFILES = {
         shortLabel: 'Interview',
         description: 'Turn your real experience and background into concise spoken answers.',
         contextLabel: 'Give Menace the background it should answer from.',
-        contextPlaceholder: 'Resume, job description, company, relevant projects, experience...',
+        contextPlaceholder:
+            'Resume, job description, company, and detailed project write-ups: paste READMEs, architecture notes, stack, features, hard problems you solved...',
         listeningText: 'Listening \u00b7 Interview',
         startLabel: 'Start Interview',
         recommendedAudioMode: 'speaker_only',

@@ -11,6 +11,7 @@ Rules:
 - Use lastKnown (YYYY-MM-DD) for time-sensitive facts when you know approximate timing; otherwise null.
 - Do NOT include passwords, API keys, authentication secrets, account numbers, exact street addresses, or other credentials.
 - Exclude highly sensitive information by default (medical, financial account details, etc.).
+- For "projects", write one detailed entry per project (up to 2000 characters each), because interviewers ask specific questions about them. Cover: the project name and what it does, who it is for, my role, the tech stack, how it is built (architecture, data model, key services and integrations), the main features, the hardest problems I hit and how I solved them, important design decisions and tradeoffs, and results or current status. Include every project you know about, including side projects.
 - For "voice", copy up to 8 passages I actually wrote to you, verbatim, that show how I naturally talk (casual explanations and answers work best; 1–5 sentences each). Keep my wording, slang and punctuation; do not polish them. Also list phrases I use often and words I never use. Skip anything sensitive.
 - Return ONLY valid JSON — no markdown fences, no commentary, no preamble.
 - Use EXACTLY this schema identifier: ${PERSONAL_CONTEXT_SCHEMA}

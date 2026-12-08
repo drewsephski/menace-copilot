@@ -110,7 +110,7 @@ describe('hosted gateway request validation', () => {
     test('still rejects an oversized system message', () => {
         const result = validateChatRequest({
             messages: [
-                { role: 'system', content: 'x'.repeat(30000) },
+                { role: 'system', content: 'x'.repeat(90000) },
                 { role: 'user', content: 'hi' },
             ],
         });
