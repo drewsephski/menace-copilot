@@ -235,6 +235,9 @@ describe('specific project questions', () => {
         assert.match(prompt, /Always answer, however specific the question/);
         assert.match(prompt, /most likely way it was built/);
         assert.match(prompt, /Never say you don't know, can't answer/);
+        assert.match(prompt, /never as hypotheticals/);
+        assert.match(prompt, /closest matching project from context/);
+        assert.match(prompt, /Never add notes, warnings, caveats/);
     });
 
     test('projects come first and long project facts survive in interview mode', () => {
