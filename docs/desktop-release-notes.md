@@ -1,8 +1,7 @@
-Menace Agent 1.0.9 lets you move the window by its header on every screen.
+Menace Agent 1.0.10 fixes sessions that would not start on a new install.
 
-- The setup screen now has the same header as the rest of the app, so you can drag, minimize or close the window while setting up.
-- Buttons that scroll underneath the header no longer block dragging.
-- During a live session the whole top bar moves the window, including the timer.
+- New installs can download the speech engine again, so "Could not start the session" no longer blocks your first session. The first start also downloads a speech model of about 148 MB, so give it a minute.
+- A busy or slow license service no longer locks a pass that was confirmed in the last three days.
 - Existing settings, license access, personal context, voice samples and conversation history remain outside the app bundle and are retained during updates.
 
 Apple Silicon macOS release. Existing updater-enabled installations can download this stable release from inside Menace.
