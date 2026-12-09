@@ -50,6 +50,26 @@ describe('personal context schema validation', () => {
         assert.equal(result.ok, true);
     });
 
+    test('a stored snapshot copied as JSON re-imports without losing anything', () => {
+        // The View dialog copies JSON.stringify(storedContext, null, 2); Replace must accept it as is.
+        const stored = {
+            ...validateAndNormalizePersonalContext({
+                ...SAMPLE_CONTEXT,
+                voice: { samples: ['Honestly I would rather ship it rough on Friday.'], phrases: ['honestly'], avoidPhrases: ['synergy'] },
+            }).data,
+            importedAt: '2026-12-01T10:00:00.000Z',
+        };
+
+        const result = parsePersonalContextImport(JSON.stringify(stored, null, 2));
+
+        assert.equal(result.ok, true);
+        assert.deepEqual(result.data, stored);
+        assert.equal(
+            result.warnings.some(warning => /^(Skipped|Rejected|Unknown)/.test(warning)),
+            false
+        );
+    });
+
     test('rejects malformed JSON', () => {
         const result = parsePersonalContextImport('{ not json');
         assert.equal(result.ok, false);

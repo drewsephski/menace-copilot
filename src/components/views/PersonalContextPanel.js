@@ -326,6 +326,15 @@ export class PersonalContextPanel extends LitElement {
                 color: var(--text-secondary);
                 font-size: var(--font-size-xs);
             }
+
+            /* The saved profile is the user's own text: let them select and copy it. */
+            .view-category-title,
+            .view-fact,
+            .view-fact-meta {
+                user-select: text;
+                -webkit-user-select: text;
+                cursor: text;
+            }
         `,
     ];
 
@@ -348,6 +357,8 @@ export class PersonalContextPanel extends LitElement {
         _loadingClear: { state: true },
         _loadingCopy: { state: true },
         _promptCopied: { state: true },
+        _loadingCopyContext: { state: true },
+        _contextCopied: { state: true },
         _toastOpen: { state: true },
         _toastMessage: { state: true },
         _toastVariant: { state: true },
@@ -379,6 +390,8 @@ export class PersonalContextPanel extends LitElement {
         this._loadingClear = false;
         this._loadingCopy = false;
         this._promptCopied = false;
+        this._loadingCopyContext = false;
+        this._contextCopied = false;
         this._toastOpen = false;
         this._toastMessage = '';
         this._toastVariant = 'success';
@@ -523,6 +536,7 @@ export class PersonalContextPanel extends LitElement {
         this._previewErrors = [];
         this._viewContext = null;
         this._promptCopied = false;
+        this._contextCopied = false;
         this._voiceErrors = [];
         this.requestUpdate();
     }
@@ -930,6 +944,27 @@ ${this._importPrompt}</pre>
         }
     }
 
+    // The stored snapshot is already valid import JSON, so what is copied here can be
+    // edited elsewhere and pasted straight back through Replace.
+    async _handleCopyContext() {
+        if (this._loadingCopyContext || !this._viewContext) {
+            return;
+        }
+        this._loadingCopyContext = true;
+        this._contextCopied = false;
+        this.requestUpdate();
+        try {
+            await navigator.clipboard.writeText(JSON.stringify(this._viewContext, null, 2));
+            this._contextCopied = true;
+            this._showToast('Personal context copied as JSON', 'success');
+        } catch {
+            this._showToast('Could not copy. Select the text and copy it manually.', 'error', 4500);
+        } finally {
+            this._loadingCopyContext = false;
+            this.requestUpdate();
+        }
+    }
+
     _openClearConfirm() {
         if (this._loadingClear) {
             return;
@@ -1056,6 +1091,14 @@ ${this._importPrompt}</pre>
                                 this._openManualImport();
                             }}
                             >Replace</ui-button
+                        >
+                        <ui-button
+                            variant="outline"
+                            ?loading=${this._loadingCopyContext}
+                            ?success=${this._contextCopied && !this._loadingCopyContext}
+                            loading-label="Copying…"
+                            @ui-click=${this._handleCopyContext}
+                            >Copy JSON</ui-button
                         >
                     </div>
                 </div>
