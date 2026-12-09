@@ -12,6 +12,8 @@ const benefitCatalog = loadBenefitCatalog();
 
 const LICENSE_KEY_MAX_LENGTH = 128;
 const STALE_GRACE_MS = 72 * 60 * 60 * 1000;
+// Polar being busy or slow says nothing about the license: 408 is our own timeout, 429 its rate limit.
+const isTransientPolarStatus = status => status === 408 || status === 429 || status >= 500;
 const CHECKOUT_SKUS = new Set(['monthly', 'search_pass', 'byok_monthly']);
 
 function shouldSkipLicense() {
@@ -336,7 +338,7 @@ async function validateStoredLicense() {
             }
         }
 
-        const stale = stored.validatedAt && Date.now() - stored.validatedAt < STALE_GRACE_MS && result.status >= 500;
+        const stale = stored.validatedAt && Date.now() - stored.validatedAt < STALE_GRACE_MS && isTransientPolarStatus(result.status);
         const staleLicense =
             stale && stored.benefitId ? { status: 'granted', benefit_id: stored.benefitId } : null;
         return publicStatus({
