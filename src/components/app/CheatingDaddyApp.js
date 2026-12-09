@@ -57,16 +57,7 @@ export class CheatingDaddyApp extends LitElement {
             align-items: center;
             height: 38px;
             background: transparent;
-        }
-
-        .drag-region {
-            flex: 1;
-            height: 100%;
             -webkit-app-region: drag;
-        }
-
-        .top-drag-bar.hidden {
-            display: none;
         }
 
         .traffic-lights {
@@ -75,10 +66,10 @@ export class CheatingDaddyApp extends LitElement {
             gap: 8px;
             padding: 0 var(--space-md);
             height: 100%;
-            -webkit-app-region: no-drag;
         }
 
         .traffic-light {
+            -webkit-app-region: no-drag;
             width: 12px;
             height: 12px;
             border-radius: 50%;
@@ -213,8 +204,9 @@ export class CheatingDaddyApp extends LitElement {
             background: var(--bg-app);
         }
 
-        /* Live mode top bar */
+        /* Live mode top bar. Rendered after the content so its drag region wins; order puts it back on top. */
         .live-bar {
+            order: -1;
             display: grid;
             grid-template-columns: auto minmax(0, 1fr) auto;
             align-items: center;
@@ -251,11 +243,11 @@ export class CheatingDaddyApp extends LitElement {
         .live-bar-left {
             display: flex;
             align-items: center;
-            -webkit-app-region: no-drag;
             z-index: 1;
         }
 
         .live-bar-back {
+            -webkit-app-region: no-drag;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -291,7 +283,6 @@ export class CheatingDaddyApp extends LitElement {
             flex-wrap: nowrap;
             gap: var(--space-sm);
             min-width: 0;
-            -webkit-app-region: no-drag;
             z-index: 1;
         }
 
@@ -344,6 +335,10 @@ export class CheatingDaddyApp extends LitElement {
             inset: 0;
             z-index: 100;
             background: var(--bg-app);
+        }
+
+        .fullscreen onboarding-view {
+            --onboarding-top-inset: 38px;
         }
 
         ::-webkit-scrollbar {
@@ -1026,36 +1021,48 @@ export class CheatingDaddyApp extends LitElement {
         `;
     }
 
+    /**
+     * The header that moves the window. Chromium applies drag regions in document order and the last
+     * one wins, so this must be rendered after the page content: otherwise a button scrolled
+     * underneath it punches a dead spot into the header.
+     */
+    renderTopBar() {
+        return html`
+            <div class="top-drag-bar">
+                <div class="traffic-lights">
+                    <button class="traffic-light close" @click=${() => this.handleClose()} title="Close"></button>
+                    <button class="traffic-light minimize" @click=${() => this._handleMinimize()} title="Minimize"></button>
+                    <button class="traffic-light maximize" title="Maximize"></button>
+                </div>
+            </div>
+        `;
+    }
+
     render() {
         if (!this._storageLoaded) {
-            return html`<div class="app-shell"></div>`;
+            return html`<div class="app-shell"></div>
+                ${this.renderTopBar()}`;
         }
 
         // Onboarding is fullscreen, no sidebar
         if (this.currentView === 'onboarding') {
-            return html` <div class="fullscreen">${this.renderCurrentView()}</div> `;
+            return html`<div class="fullscreen">${this.renderCurrentView()}</div>
+                ${this.renderTopBar()}`;
         }
 
         const isLive = this._isLiveMode();
 
         return html`
             <div class="app-shell">
-                <div class="top-drag-bar ${isLive ? 'hidden' : ''}">
-                    <div class="traffic-lights">
-                        <button class="traffic-light close" @click=${() => this.handleClose()} title="Close"></button>
-                        <button class="traffic-light minimize" @click=${() => this._handleMinimize()} title="Minimize"></button>
-                        <button class="traffic-light maximize" title="Maximize"></button>
-                    </div>
-                    <div class="drag-region"></div>
-                </div>
                 ${this.renderSidebar()}
                 <div class="content">
-                    ${isLive ? this.renderLiveBar() : ''}
                     <div class="content-inner ${isLive ? 'live' : ''} ${this._personalContextModalOpen ? 'modal-locked' : ''}">
                         <div class="view-slot">${this.renderCurrentView()}</div>
                     </div>
+                    ${isLive ? this.renderLiveBar() : ''}
                 </div>
             </div>
+            ${isLive ? '' : this.renderTopBar()}
         `;
     }
 }

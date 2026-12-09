@@ -37,6 +37,8 @@ export class OnboardingView extends LitElement {
             align-items: center;
             overflow-x: hidden;
             overflow-y: auto;
+            /* Keeps the slide clear of the window header that sits on top of it. */
+            padding-top: var(--onboarding-top-inset, 0);
             border-radius: var(--radius-hood);
             border: 1px solid var(--border);
             background: var(--bg-app);
