@@ -8,6 +8,12 @@ const CONFIG_FILENAME = 'menace-runtime-config.json';
 /** Production Menace gateway (Vercel serverless). Override via env or menace-runtime-config.json. */
 const DEFAULT_HOSTED_API_BASE_URL = 'https://menace-agent.vercel.app/api';
 
+/**
+ * Where a fresh install downloads the whisper/llama runners from. Every file is checked against the
+ * SHA-256 pinned in native-ai-runtime.js, and without a source a new install cannot start a session.
+ */
+const DEFAULT_LOCAL_AI_BINARIES_BASE_URL = 'https://github.com/sohzm/cheating-daddy/releases/download/v0.7.0';
+
 let cachedConfig = null;
 
 function trimOrNull(value) {
@@ -57,7 +63,9 @@ function getPublicRuntimeConfig() {
         updateManifestUrl: trimOrNull(process.env.MENACE_UPDATE_MANIFEST_URL) ?? trimOrNull(file.updateManifestUrl),
         releasePageUrl: trimOrNull(process.env.MENACE_RELEASE_PAGE_URL) ?? trimOrNull(file.releasePageUrl),
         localAiBinariesBaseUrl:
-            trimOrNull(process.env.MENACE_LOCAL_AI_BINARIES_BASE_URL) ?? trimOrNull(file.localAiBinariesBaseUrl),
+            trimOrNull(process.env.MENACE_LOCAL_AI_BINARIES_BASE_URL) ??
+            trimOrNull(file.localAiBinariesBaseUrl) ??
+            DEFAULT_LOCAL_AI_BINARIES_BASE_URL,
         hostedApiBaseUrl:
             trimOrNull(process.env.MENACE_HOSTED_API_BASE_URL) ??
             trimOrNull(file.hostedApiBaseUrl) ??
@@ -78,6 +86,7 @@ function isHostedGatewayConfigured() {
 module.exports = {
     CONFIG_FILENAME,
     DEFAULT_HOSTED_API_BASE_URL,
+    DEFAULT_LOCAL_AI_BINARIES_BASE_URL,
     getPublicRuntimeConfig,
     resetPublicRuntimeConfigCache,
     isHostedGatewayConfigured,

@@ -10,5 +10,6 @@ assert.equal(source.releasePageUrl, 'https://github.com/drewsephski/menace-copil
 assert.throws(() => getUpdateSource('../other', 'darwin', 'arm64'));
 assert.throws(() => getUpdateSource('1.0.1', 'darwin', 'x64'));
 const binariesUrl = getLocalAiBinariesBaseUrl();
-assert.ok(binariesUrl === null || typeof binariesUrl === 'string');
+// A null source ships an app whose fresh installs can never start a session.
+assert.match(String(binariesUrl), /^https:\/\//);
 console.log('Update/release source configuration OK');
